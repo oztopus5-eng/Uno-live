@@ -1,0 +1,34 @@
+/* Shared visual language for all UNO LIVE screens */
+:root {
+  --bg: #0b0b12;
+  --bg2: #12121c;
+  --panel: #171726;
+  --panel2: #1f1f33;
+  --line: #2b2b45;
+  --text: #f4f4fb;
+  --muted: #9a9ab8;
+  --red: #ED2939;
+  --yellow: #FFC20E;
+  --green: #22A65A;
+  --blue: #1C6FE8;
+  --accent: #ffcf2e;
+  --ok: #2fd27a;
+  --warn: #ffb020;
+  --bad: #ff4d5a;
+  --radius: 16px;
+  --font: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Roboto, Arial, sans-serif;
+  --display: "Arial Black", "Segoe UI Black", "Helvetica Neue", Impact, var(--font);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); }
+button { font: inherit; color: inherit; cursor: pointer; }
+.brand {
+  font-family: var(--display); font-weight: 900; font-style: italic; letter-spacing: -0.02em;
+  display: inline-flex; align-items: baseline; gap: .04em;
+}
+.brand .u { color: var(--red); } .brand .n { color: var(--yellow); } .brand .o { color: var(--green); }
+.brand .live { margin-left: .25em; color: #fff; background: var(--blue); padding: 0 .35em; border-radius: .3em; font-size: .72em; transform: translateY(-.1em); }
+.stripe { height: 4px; background: linear-gradient(90deg, var(--red) 0 25%, var(--yellow) 25% 50%, var(--green) 50% 75%, var(--blue) 75%); }
+.dot { width: .6em; height: .6em; border-radius: 50%; display: inline-block; background: var(--bad); box-shadow: 0 0 .6em currentColor; }
+.dot.ok { background: var(--ok); color: var(--ok); } .dot.warn { background: var(--warn); color: var(--warn); } .dot.bad { color: var(--bad); }

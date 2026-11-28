@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>UNO LIVE</title><link rel="icon" href="icon.svg"><link rel="stylesheet" href="theme.css">
+<style>
+  body { min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: radial-gradient(circle at 50% 20%, #1c1c30, #0b0b12); }
+  main { max-width: 760px; text-align: center; }
+  .brand { font-size: clamp(48px, 10vw, 88px); }
+  p.lead { color: var(--muted); font-size: 18px; margin: 8px 0 28px; }
+  .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  a.choice { display: block; text-decoration: none; color: var(--text); background: var(--panel); border: 2px solid var(--line); border-radius: 22px; padding: 26px 20px; transition: transform .1s, border-color .15s; }
+  a.choice:hover { transform: translateY(-3px); border-color: var(--yellow); }
+  .ico { font-size: 54px; } h2 { margin: 8px 0 4px; font-family: var(--display); font-style: italic; }
+  .choice p { color: var(--muted); margin: 0; line-height: 1.4; }
+  .steps { text-align: left; color: var(--muted); margin-top: 28px; line-height: 1.7; background: var(--panel); border-radius: 16px; padding: 16px 22px; }
+  .steps b { color: var(--text); }
+</style></head>
+<body><main>
+  <div class="brand"><span class="u">U</span><span class="n">N</span><span class="o">O</span><span class="live">LIVE</span></div>
+  <p class="lead">Real cards. Digital table.</p>
+  <div class="choices">
+    <a class="choice" href="table.html"><div class="ico">📽️</div><h2>Table display</h2><p>Open this on the <b>iPad</b> plugged into the projector.</p></a>
+    <a class="choice" href="phone.html"><div class="ico">📱</div><h2>Camera &amp; controls</h2><p>Open this on the <b>phone</b> watching the discard pile.</p></a>
+  </div>
+  <ol class="steps">
+    <li>iPad: plug into the projector (USB-C/Lightning → HDMI), open <b>Table display</b>, tap <b>Start</b>.</li>
+    <li>Phone: scan the QR code on the projected screen (or open <b>Camera &amp; controls</b> and type the code).</li>
+    <li>Put the phone above the pile, looking down. Teach the 15 symbols once, enter player names, play!</li>
+  </ol>
+</main></body></html>

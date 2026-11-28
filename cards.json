@@ -1,0 +1,26 @@
+{
+  "colors": ["red", "yellow", "green", "blue"],
+  "colorHex": {
+    "red": "#ED2939",
+    "yellow": "#FFC20E",
+    "green": "#22A65A",
+    "blue": "#1C6FE8",
+    "wild": "#14141A"
+  },
+  "values": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "skip", "reverse", "draw2", "wild", "wild4"],
+  "coloredValues": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "skip", "reverse", "draw2"],
+  "wildValues": ["wild", "wild4"],
+  "labels": {
+    "0": "0", "1": "1", "2": "2", "3": "3", "4": "4",
+    "5": "5", "6": "6", "7": "7", "8": "8", "9": "9",
+    "skip": "Skip",
+    "reverse": "Reverse",
+    "draw2": "Draw Two",
+    "wild": "Wild",
+    "wild4": "Wild Draw Four"
+  },
+  "points": {
+    "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+    "skip": 20, "reverse": 20, "draw2": 20, "wild": 50, "wild4": 50
+  }
+}
