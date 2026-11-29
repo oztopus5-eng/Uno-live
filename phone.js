@@ -32,6 +32,8 @@ const DEFAULTS = {
 };
 const settings = merge(DEFAULTS, LS.get('settings', {}));
 const saveSettings = () => LS.set('settings', settings);
+// v5: both piles are found automatically (face-down deck = draw pile, face-up card = discard pile) – drop old hand-drawn boxes
+if (!settings.vision.v5) { Object.assign(settings.vision, { roi: null, draw_roi: null, draw_roi_auto: false, draw_auto: true, v5: true }); saveSettings(); }
 // v2 scores readings differently (rules-assisted), so the old 75% default became too strict
 if (!settings.vision.v3) { if (settings.vision.stable_frames === 4) settings.vision.stable_frames = 3; settings.vision.v3 = true; saveSettings(); }
 if (!settings.vision.v2) { if (settings.vision.auto_threshold === 0.75) settings.vision.auto_threshold = 0.6; settings.vision.v2 = true; saveSettings(); }
@@ -436,7 +438,7 @@ function autoDrawPile(res) {
   if (old && Math.abs(old[0] + old[2] / 2 - (roi[0] + roi[2] / 2)) < old[2] * 0.25 && Math.abs(old[1] + old[3] / 2 - (roi[1] + roi[3] / 2)) < old[3] * 0.25) return;
   v.draw_roi = roi.map(x => +x.toFixed(4)); v.draw_roi_auto = true; saveSettings();
   drawWatch.reset(); dzPrev = null; dzBase = null;
-  toast(old ? 'Draw pile moved – following it' : '📷 Found the draw pile – watching it for draws (▦ Draw to change)', 'ok');
+  toast(old ? 'Draw pile moved – following it' : '📷 Found the draw pile (face-down cards)', 'ok');
 }
 
 // ---- draw pile: a hand reaching into the deck area and leaving = a card drawn
@@ -737,22 +739,22 @@ function renderOverlay() {
   if (dr) {
     const [x, y, w, h] = dr, st = drawWatch.state, col = st === 'active' ? '#38d27a' : st === 'covered' ? '#ffb020' : '#3fd0ff';
     ctx.setLineDash([4, 4]); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(x * W, y * H, w * W, h * H); ctx.setLineDash([]);
-    ctx.fillStyle = col; ctx.fillText(`DRAW PILE${settings.vision.draw_roi_auto ? ' (auto)' : ''}${st === 'active' ? ' · hand in' : st === 'covered' ? ' · covered' : ''}`, x * W + 4, y * H + 13);
+    ctx.fillStyle = col; ctx.fillText(`DRAW PILE${st === 'active' ? ' · hand in' : st === 'covered' ? ' · covered' : ''}`, x * W + 4, y * H + 13);
   }
   if (dragStart && dragNow) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(dragStart[0] * W, dragStart[1] * H, (dragNow[0] - dragStart[0]) * W, (dragNow[1] - dragStart[1]) * H); }
   const d = detection;
   const poly = (q) => { ctx.beginPath(); q.forEach(([x, y], i) => (i ? ctx.lineTo(x * W, y * H) : ctx.moveTo(x * W, y * H))); ctx.closePath(); ctx.stroke(); };
   const tag = (q, label, col) => { const tw = ctx.measureText(label).width, [lx, ly] = q[0]; ctx.fillStyle = col; ctx.fillRect(lx * W, Math.max(0, ly * H - 20), tw + 10, 18); ctx.fillStyle = '#000'; ctx.fillText(label, lx * W + 5, Math.max(13, ly * H - 7)); };
-  if (d?.deck && !dr) { ctx.setLineDash([3, 3]); ctx.strokeStyle = '#3fd0ff'; ctx.lineWidth = 2; poly(d.deck); ctx.setLineDash([]); }
+  if (d?.deck && !dr) { ctx.setLineDash([3, 3]); ctx.strokeStyle = '#3fd0ff'; ctx.lineWidth = 2; poly(d.deck); ctx.setLineDash([]); tag(d.deck, 'DRAW PILE', '#3fd0ff'); }
   ctx.font = '800 12px system-ui';
   if (d?.found) {
     const col = d.back ? '#8888aa' : d.occluded ? '#ffb020' : CONF_COLOR[confClass(d.confidence)];
     ctx.strokeStyle = col; ctx.lineWidth = 3; poly(d.quad);
-    tag(d.quad, d.back ? 'CARD BACK – ignored' : d.occluded ? `${cardName(d.card)} · hand in the way` : `${cardName(d.card)} ${Math.round(d.confidence * 100)}%${d.covered ? ' · partly covered' : ''}`, col);
+    tag(d.quad, d.back ? 'CARD BACK – ignored' : `DISCARD PILE · ${d.occluded ? `${cardName(d.card)} · hand in the way` : `${cardName(d.card)} ${Math.round(d.confidence * 100)}%${d.covered ? ' · partly covered' : ''}`}`, col);
   } else if (d?.occluded && d.quad && d.card) {
     // the top card is under a hand: shown where it was, dashed – it is NOT a new card and NOT gone
     ctx.setLineDash([6, 4]); ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 2; poly(d.quad); ctx.setLineDash([]);
-    tag(d.quad, `${cardName(d.card)} · covered`, '#ffb020');
+    tag(d.quad, `DISCARD PILE · ${cardName(d.card)} · covered`, '#ffb020');
   }
   $('camStats').textContent = stream ? `${video.videoWidth}×${video.videoHeight} · vision ${(frameTimes.length / 2).toFixed(1)} fps · ${perf.read.toFixed(0)} ms read · ${perf.lag.toFixed(0)} ms lag${vc?.mode === 'page' ? ' · (no worker)' : ''}${d?.moving ? ' · movement…' : ''}` : '';
 }
