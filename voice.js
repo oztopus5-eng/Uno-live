@@ -32,65 +32,104 @@ export function parseColor(text) {
 
 export const voiceSupported = () => typeof window !== 'undefined' && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
 
-// Listens for one colour. Events (via onUpdate): { state: 'listening'|'heard'|'repeat'|'error'|'off', text, color, msg }
+// Words that can stand around a colour in a short answer ("blue please", "make it green", "it's red").
+// A *spoken-so-far* (interim) result is only trusted when it is one of these short answers and the speech
+// engine has stopped changing it – iPhone Safari often never sends a "final" result while it keeps listening.
+const FILLER = new Set(['its', "it's", 'it', 'is', 'make', 'go', 'with', 'please', 'the', 'colour', 'color', 'um', 'uh', 'ok', 'okay', 'i', 'say', 'pick', 'choose', 'let', "let's", 'lets']);
+export function shortAnswer(text) {
+  const words = String(text || '').toLowerCase().replace(/[^\p{L}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+  if (!words.length || words.length > 4) return null;
+  const res = parseColor(text);
+  if (!res?.color) return null;
+  return words.every(w => FILLER.has(w) || WORD.get(w) === res.color) ? res : null;
+}
+
+// Listens for one colour. Events (via onUpdate):
+//   { state: 'listening'|'heard'|'repeat'|'error'|'off', text, color, msg }
+// status (for the microphone indicator): 'idle' | 'listening' | 'blocked' | 'nomic' | 'offline' | 'unsupported'
 export class VoiceColor {
-  constructor({ lang = 'en-US', timeoutMs = 7000, minConfidence = 0.35, onColor = () => {}, onUpdate = () => {} } = {}) {
-    Object.assign(this, { lang, timeoutMs, minConfidence, onColor, onUpdate });
-    this.rec = null; this.active = false; this.token = 0; this.tries = 0;
+  constructor({ lang = 'en-US', timeoutMs = 7000, minConfidence = 0.35, settleMs = 600, onColor = () => {}, onUpdate = () => {}, onStatus = () => {} } = {}) {
+    Object.assign(this, { lang, timeoutMs, minConfidence, settleMs, onColor, onUpdate, onStatus });
+    this.rec = null; this.active = false; this.token = 0; this.tries = 0; this.status = voiceSupported() ? 'idle' : 'unsupported';
   }
   get supported() { return voiceSupported(); }
+  setStatus(s) { if (this.status !== s) { this.status = s; this.onStatus(s); } }
   // ask for the microphone once (from a tap), so later listening starts without a prompt
   async permit() {
     if (!navigator.mediaDevices?.getUserMedia) return true;
-    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
-    s.getTracks().forEach(t => t.stop());
-    return true;
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+      s.getTracks().forEach(t => t.stop());
+      if (this.status === 'blocked' || this.status === 'nomic') this.setStatus('idle');
+      return true;
+    } catch (e) { this.setStatus(e?.name === 'NotFoundError' ? 'nomic' : 'blocked'); throw e; }
   }
   // start listening for the wild played at `token` (the engine's play id), so a late answer can't hit a new wild
   start(token) {
-    if (!this.supported) { this.onUpdate({ state: 'error', msg: 'Voice isn’t supported in this browser – tap a colour' }); return false; }
+    if (!this.supported) { this.setStatus('unsupported'); this.onUpdate({ state: 'error', msg: 'Voice isn’t supported in this browser – tap a colour' }); return false; }
     if (this.active && this.token === token) return true;
     this.stop(); this.active = true; this.token = token; this.tries = 0; this.startedAt = Date.now();
+    this.armWindow();
     this.spin();
     return true;
+  }
+  // the listening window runs from the wild (or the last "say it again"), not from each restart of the engine
+  armWindow() {
+    clearTimeout(this.timer); const tok = this.token;
+    this.timer = setTimeout(() => { if (this.active && tok === this.token) this.retry('Didn’t catch a colour – say it again', this.heardText || ''); }, this.timeoutMs);
   }
   spin() {
     if (!this.active) return;
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition, rec = new SR(), tok = this.token;
     rec.lang = this.lang; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 3;
-    this.rec = rec; let finalText = '', decided = false;
+    this.rec = rec; let finalText = '', decided = false, settle = null, lastInterim = ''; const sid = this.spinId = (this.spinId || 0) + 1;
+    this.heardText = '';
     const decide = (res, text) => {
-      if (decided || !this.active || tok !== this.token) return;
+      if (decided || !this.active || tok !== this.token || sid !== this.spinId) return;
+      clearTimeout(settle);
       if (res?.color) { decided = true; this.onUpdate({ state: 'heard', text, color: res.color }); this.stop(); this.onColor(res.color, text, tok); }
       else if (res?.ambiguous) { decided = true; this.retry(`Heard ${res.ambiguous.join(' and ')} – say just one colour`, text); }
     };
     rec.onresult = (e) => {
-      let interim = '';
+      let interim = '', interimAlts = [];
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
         if (r.isFinal) {
+          clearTimeout(settle);
           // look at every alternative: if they disagree on the colour, it isn't clear enough
           const alts = Array.from(r).filter(a => a.confidence === 0 || a.confidence >= this.minConfidence || r.length === 1);
           const picks = alts.map(a => parseColor(a.transcript)).filter(Boolean);
           const best = parseColor(r[0].transcript);
-          finalText += ' ' + r[0].transcript;
+          finalText += ' ' + r[0].transcript; this.heardText = finalText.trim();
           const colors = new Set(picks.flatMap(p => p.color ? [p.color] : p.ambiguous));
           if (best?.color && colors.size <= 1 && (r[0].confidence === 0 || r[0].confidence >= this.minConfidence)) decide(best, finalText.trim());
           else if (best?.ambiguous || colors.size > 1) decide({ ambiguous: [...colors] }, finalText.trim());
           else if (best?.color) this.retry('Not sure I heard that – say the colour again', finalText.trim());
-        } else interim += r[0].transcript;
+          if (decided) return;
+        } else { interim += r[0].transcript; interimAlts = Array.from(r).map(a => a.transcript); }
       }
-      if (interim) this.onUpdate({ state: 'listening', text: interim.trim() });
+      if (interim) {
+        this.heardText = (finalText + ' ' + interim).trim();
+        this.onUpdate({ state: 'listening', text: interim.trim() });
+        // a short answer that the engine stops changing is what was said – accept it after settleMs.
+        // Anything longer, two colours, or alternatives that disagree waits for the final result instead.
+        if (interim.trim() !== lastInterim) {
+          lastInterim = interim.trim(); clearTimeout(settle);
+          const res = shortAnswer(interim), altColors = new Set(interimAlts.map(t => parseColor(t)).filter(Boolean).flatMap(p => p.color ? [p.color] : p.ambiguous));
+          if (res && altColors.size <= 1 && !finalText.trim()) settle = setTimeout(() => decide(res, interim.trim()), this.settleMs);
+        }
+      }
     };
+    rec.onstart = () => this.setStatus('listening');
     rec.onerror = (e) => {
-      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { this.active = false; this.onUpdate({ state: 'error', msg: 'Microphone blocked – allow it in the browser settings, or tap a colour' }); }
-      else if (e.error === 'audio-capture') { this.active = false; this.onUpdate({ state: 'error', msg: 'No microphone found – tap a colour' }); }
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { this.active = false; clearTimeout(this.timer); this.setStatus('blocked'); this.onUpdate({ state: 'error', msg: 'Microphone blocked – allow it in the browser settings, or tap a colour' }); }
+      else if (e.error === 'audio-capture') { this.active = false; clearTimeout(this.timer); this.setStatus('nomic'); this.onUpdate({ state: 'error', msg: 'No microphone found – tap a colour' }); }
+      else if (e.error === 'network') { this.active = false; clearTimeout(this.timer); this.setStatus('offline'); this.onUpdate({ state: 'error', msg: 'Voice needs internet on this phone – tap a colour' }); }
+      // 'no-speech' / 'aborted': the engine just stopped – onend restarts it
     };
-    rec.onend = () => { if (this.active && tok === this.token && this.rec === rec) setTimeout(() => this.spin(), 150); };   // browsers stop after a pause: keep going
+    rec.onend = () => { clearTimeout(settle); if (this.active && tok === this.token && this.rec === rec && !decided) setTimeout(() => this.spin(), 150); };   // browsers stop after a pause: keep going
     try { rec.start(); this.onUpdate({ state: 'listening', text: '' }); }
     catch { setTimeout(() => this.spin(), 300); }
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => { if (this.active && tok === this.token && !decided) this.retry('Didn’t catch a colour – say it again', finalText.trim()); }, this.timeoutMs);
   }
   retry(msg, text) {
     this.tries++;
@@ -98,11 +137,24 @@ export class VoiceColor {
     try { this.rec && (this.rec.onend = null, this.rec.abort()); } catch {}
     this.rec = null;
     if (this.tries >= 4) { this.stop(); this.onUpdate({ state: 'off', msg: 'Tap a colour on the phone' }); return; }
+    this.armWindow();
     setTimeout(() => this.spin(), 400);
   }
   stop() {
     this.active = false; clearTimeout(this.timer);
     if (this.rec) { try { this.rec.onend = null; this.rec.abort(); } catch {} }
     this.rec = null;
+    if (this.status === 'listening') this.setStatus('idle');
   }
+}
+
+// Microphone level for the setup screen: proves the phone hears you (speech recognition itself always
+// uses the phone's default microphone – browsers don't let a page pick another one for it).
+export async function micMeter(onLevel, deviceId = null) {
+  const s = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { deviceId: { exact: deviceId } } : true });
+  const AC = window.AudioContext || window.webkitAudioContext, ac = new AC(), src = ac.createMediaStreamSource(s), an = ac.createAnalyser();
+  an.fftSize = 512; src.connect(an); const buf = new Uint8Array(an.fftSize); let on = true;
+  const tick = () => { if (!on) return; an.getByteTimeDomainData(buf); let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v - 128)); onLevel(m / 128); requestAnimationFrame(tick); };
+  tick();
+  return () => { on = false; s.getTracks().forEach(t => t.stop()); ac.close?.(); };
 }

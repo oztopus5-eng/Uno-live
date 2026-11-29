@@ -1,5 +1,5 @@
 // node tests/watch.test.mjs – card switching / take-backs on the pile, and draw-pile watching
-import { PileWatcher, DrawWatcher } from '../watch.js';
+import { PileWatcher, DrawWatcher, SuspicionGate } from '../watch.js';
 import { Game } from '../game.js';
 import assert from 'node:assert/strict';
 
@@ -94,6 +94,80 @@ t('draws feed the engine: penalty pick-ups absorbed, own draw counted', () => {
   const g = new Game(['A', 'B', 'C'], 7); g.play(R(5)); g.play({ color: 'red', value: 'draw2' });
   g.cameraDraw(); g.cameraDraw(); g.cameraDraw();
   assert.deepEqual(g.state.players.map(p => p.cards), [6, 9, 8]);
+});
+
+// ---- v5: fair-play evidence, hands resting on the deck, second draws
+t('a take-back is only a suspicion: one clear reading is never enough to accuse', () => {
+  const gate = new SuspicionGate();
+  // seen once, clearly
+  assert.equal(gate.start({ kind: 'takeback', card: R(5), conf: 0.99, t: 0, placeKnown: true }), null);
+  // a hand was over the top card – the top card shows again: cancelled, nobody warned
+  const out = gate.see({ card: R(7), conf: 0.95, t: 600, top: R(7) });
+  assert.equal(out.status, 'cancel');
+});
+
+t('a real take-back: the card stays off, seen clearly for 1.5 s → confirmed', () => {
+  const gate = new SuspicionGate(); let out = gate.start({ kind: 'takeback', card: R(5), conf: 0.97, t: 0, placeKnown: true });
+  for (let k = 1; k <= 20 && !out; k++) out = gate.see({ card: R(5), conf: 0.96, t: k * 100, top: R(7) });
+  assert.equal(out.status, 'confirm'); assert.ok(out.ms >= 1500, 'not before 1.5 s');
+});
+
+t('blurry evidence never becomes an accusation: it ends as "uncertain" (host review) or is dropped', () => {
+  let gate = new SuspicionGate(), out = gate.start({ kind: 'switch', card: B(2), conf: 0.7, t: 0, placeKnown: true });
+  for (let k = 1; k <= 60 && !out; k++) out = gate.see({ card: B(2), conf: 0.7, t: k * 100 });
+  assert.equal(out.status, 'uncertain');
+  // where the card came from is unknown → never confirmed, however clear
+  gate = new SuspicionGate(); out = gate.start({ kind: 'takeback', card: R(5), conf: 0.99, t: 0, placeKnown: false });
+  for (let k = 1; k <= 60 && !out; k++) out = gate.see({ card: R(5), conf: 0.99, t: k * 100 });
+  assert.equal(out.status, 'uncertain');
+  // seen once, then only hands / nothing: a misread, not an event
+  gate = new SuspicionGate(); out = gate.start({ kind: 'takeback', card: R(5), conf: 0.9, t: 0, placeKnown: true });
+  for (let k = 1; k <= 60 && !out; k++) out = gate.see({ card: null, t: k * 100 });
+  assert.equal(out.status, 'cancel');
+  // covered (weak) readings don't count as evidence
+  gate = new SuspicionGate(); out = gate.start({ kind: 'takeback', card: R(5), conf: 0.99, t: 0, placeKnown: true });
+  for (let k = 1; k <= 30 && !out; k++) out = gate.see({ card: R(5), conf: 0.99, t: k * 100, weak: true });
+  assert.notEqual(out?.status, 'confirm');
+});
+
+t('take-back without a known position is marked so it can only be "unsure"', () => {
+  const g = new Game(['A', 'B', 'C']), w = new PileWatcher();
+  camPlay(g, w, R(5), null, 0); camPlay(g, w, R(7), Q(.55, .5), 10000);
+  const d = w.read({ card: R(5), quad: Q(.5, .5), t: 13000 }, ctx(g));
+  assert.equal(d.action, 'takeback'); assert.equal(d.placeKnown, false);
+});
+
+t('draw watcher: a hand resting on the deck is "covered", and only counts once the deck looks like the deck again', () => {
+  const dw = new DrawWatcher(); let out = null, k = 0; const f = (m, base) => { const r = dw.frame({ motion: m, other: 0, t: (k++) * 60, base }); if (r) out = r; };
+  f(1, 1); f(20, 30); f(25, 30); f(22, 30);              // hand comes in
+  for (let i = 0; i < 30; i++) f(0.5, 30);                 // rests there, still (1.8 s)
+  assert.equal(out, null); assert.equal(dw.state, 'covered');
+  f(20, 30); f(18, 20); f(15, 10);                         // leaves
+  for (let i = 0; i < 6; i++) f(0.5, 2);
+  assert.equal(out.kind, 'draw'); assert.equal(out.sure, false, 'resting on the deck = maybe, maybe not');
+});
+
+t('draw watcher: a quick reach in and out is a sure draw; the deck moved for good is no draw', () => {
+  let dw = new DrawWatcher(), out = null, k = 0; const f = (m, base) => { const r = dw.frame({ motion: m, other: 0, t: (k++) * 60, base }); if (r) out = r; };
+  f(1, 1); for (let i = 0; i < 8; i++) f(20, 25); for (let i = 0; i < 6; i++) f(0.5, 2);
+  assert.equal(out.kind, 'draw'); assert.equal(out.sure, true);
+  dw = new DrawWatcher(); out = null; k = 0;
+  f(1, 1); for (let i = 0; i < 8; i++) f(20, 25); for (let i = 0; i < 120; i++) f(0.5, 25);
+  assert.equal(out.kind, 'ignored'); assert.equal(out.rebase, true);
+});
+
+t('a second reach into the deck on the same turn counts, but the count is marked unsure', () => {
+  const g = new Game(['A', 'B', 'C'], 7); g.play(R(5));
+  g.cameraDraw(); assert.equal(g.state.players[0].sure, true);
+  g.cameraDraw(); assert.equal(g.state.players[0].cards, 9); assert.equal(g.state.players[0].sure, false);
+});
+
+t('unsure fair-play checks are logged for review, never shown as a warning', () => {
+  const g = new Game(['A', 'B']); g.play(R(5));
+  const ev = g.noteCheck({ kind: 'takeback', player: 0, card: R(5), reason: 'Maybe A picked their Red 5 back up' });
+  assert.deepEqual(ev, []); assert.equal(g.state.violation, null);
+  assert.equal(g.auditLog().at(-1).kind, 'check');
+  g.reviewCheck({ kind: 'takeback', player: 0 }, 'fine'); assert.equal(g.auditLog().at(-1).how, 'fine');
 });
 
 console.log(`watch tests passed (${n})`);

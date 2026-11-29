@@ -2,9 +2,9 @@
 import { cardSVG, cardName, HEX, COLORS, WILD_VALUES, ALL_VALUES, LABELS } from './cards.js';
 import { interfaceSize, fitCorners, rotateCorners, scaleCorners, moveCorners, isConvexQuad } from './geometry.js';
 import { Game, GameError, IllegalPlay, normalizeCard, cardLabel } from './game.js';
-import { PileWatcher, DrawWatcher } from './watch.js';
-import { VoiceColor, voiceSupported } from './voice.js';
-import { createVision } from './vision.js';
+import { PileWatcher, DrawWatcher, SuspicionGate, sameCard } from './watch.js';
+import { VoiceColor, voiceSupported, micMeter } from './voice.js';
+import { VisionClient } from './vision-client.js';
 import { PhoneLink, GhostHub } from './link.js';
 import qrcode from './qrcode.mjs';
 
@@ -18,7 +18,7 @@ const merge = (a, b) => { const o = structuredClone(a); for (const [k, v] of Obj
 
 // ======================================================================= persistent state
 const DEFAULTS = {
-  vision: { enabled: true, roi: null, draw_roi: null, draw_detect: true, instant: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
+  vision: { enabled: true, roi: null, draw_roi: null, draw_auto: true, draw_detect: true, instant: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
   fair: { warn_illegal: 0.7, swap_window: 2.5 },
   voice: { enabled: false, lang: 'en-US' },
   table: { shape: 'rectangle', unit: 'cm', width: 150, length: 90, diameter: 110, interface_mode: 'table', interface_width: 100, interface_height: 60,
@@ -67,7 +67,10 @@ link.on('message', (m) => {
   if (m.type === 'hello' && Array.isArray(m.screen)) { settings.projection.screen = m.screen; saveSettings(); renderTable(); broadcast(); }
   if (m.type === 'corners' && Array.isArray(m.corners)) { settings.projection.corners = m.corners; saveSettings(); if (!dragging) { corners = m.corners.map(c => [...c]); drawHandles(); } broadcast(); }
 });
-function broadcast() {
+// several things can change in one go (a play, the timer, the voice state): send the table ONE state update for them
+let bcQueued = false;
+function broadcast() { if (bcQueued) return; bcQueued = true; queueMicrotask(() => { bcQueued = false; broadcastNow(); }); }
+function broadcastNow() {
   link.send({ type: 'state', state: { game: game.view(), settings: { table: settings.table, projection: settings.projection, timer: settings.timer, sound: settings.sound }, calibration_mode: calibrationMode, timer: timerView(), ghosts: ghostStatusMap(), voice: voiceState && game.state.status === 'awaiting_color' ? { state: voiceState.state, msg: voiceState.msg || '' } : null } });
   sendGhosts();
 }
@@ -107,10 +110,10 @@ function playManual(card, source = 'manual') {
 // keep the pile watcher in step with what the engine accepted
 function pileAfter(events) {
   for (const e of events) {
-    if (e.kind === 'play') { pile.pushed(e.card, { by: e.player, virtual: !!e.ghost, quad: e.source === 'camera' || e.source === 'amend' ? camQuad : null }); camQuad = null; }
+    if (e.kind === 'play') { lastPlayT = Date.now(); pile.pushed(e.card, { by: e.player, virtual: !!e.ghost, quad: e.source === 'camera' || e.source === 'amend' ? camQuad : null }); camQuad = null; }
     else if (e.kind === 'start') { pile.pushed(e.card, { by: null, quad: e.source === 'camera' ? camQuad : null }); camQuad = null; }
     else if (e.kind === 'amend') pile.stack.shift();     // the original card is replaced by the play that follows
-    else if (['undo', 'redo', 'discard_set', 'new_round', 'setup'].includes(e.kind)) pile.sync(game.state.discard_history, game.state.active_color);
+    else if (['undo', 'redo', 'discard_set', 'new_round', 'setup'].includes(e.kind)) { pile.sync(game.state.discard_history, game.state.active_color); suspicion.cancel(); }
     else if (e.kind === 'uno_check') unoAsk = { player: e.player };
     else if (e.kind === 'violation_clear') pile.clearLifted();
   }
@@ -292,10 +295,11 @@ new MutationObserver(() => syncTimer()).observe(document.getElementById('picker'
 
 // ======================================================================= camera + vision
 const video = $('video'), overlay = $('overlay');
-let stream = null, cv = null, vision = null, templates = null, detector = null, detection = null;
+let stream = null, vc = null, templates = null, detection = null;
 const work = document.createElement('canvas');
 let wakeLock = null;
 
+// OpenCV on the page – only used when this browser can't run the card reader in a background worker
 function loadOpenCV() {
   return new Promise((resolve, reject) => {
     const s = document.createElement('script');
@@ -312,14 +316,13 @@ function loadOpenCV() {
     document.head.appendChild(s);
   });
 }
-loadOpenCV().then((c) => {
-  cv = c; vision = createVision(cv);
-  templates = new vision.TemplateStore(LS.get('templates', []));
-  detector = new vision.Detector(templates);
-  $('cvStatus').textContent = 'Vision engine ready';
+vc = new VisionClient(LS.get('templates', []));
+templates = vc.templates;
+vc.start(loadOpenCV).then((mode) => {
+  $('cvStatus').textContent = mode === 'worker' ? 'Vision engine ready' : 'Vision engine ready (on the page – slower)';
   renderTeach(); renderChips();
 }).catch((e) => { $('cvStatus').textContent = e.message; toast(e.message, 'bad'); });
-const saveTemplates = () => { LS.set('templates', templates.serialize()); renderTeach(); };
+const saveTemplates = () => { LS.set('templates', templates.serialize()); vc.syncTemplates(); renderTeach(); };
 
 async function startCamera() {
   if (!navigator.mediaDevices?.getUserMedia) { toast('This browser cannot use the camera (open the https:// page in Safari or Chrome).', 'bad'); return; }
@@ -354,47 +357,93 @@ document.addEventListener('visibilitychange', async () => {
 $('btnCamStart').onclick = startCamera;
 $('btnCamStop').onclick = stopCamera;
 
-let looping = false, lastDebug = 0, frameTimes = [];
+// ---- the frame loop
+// Every NEW camera frame: the draw pile is checked (tiny and cheap, on the page). The card reader gets the newest
+// frame whenever it is free – it never queues up old frames, so what it reads is never behind the table.
+// perf: rolling timings shown under the camera view (Setup → nothing to set; it just shows what's slow)
+let looping = false, lastDebug = 0, frameTimes = [], lastVideoT = -1, framesSeen = 0, framesSame = 0;
+const perf = { grab: 0, read: 0, lag: 0, n: 0 };
+const avg = (k, v) => { perf[k] = perf[k] ? perf[k] * 0.9 + v * 0.1 : v; };
 async function loop() {
   if (looping) return; looping = true;
   while (stream) {
-    const t0 = performance.now();
-    if (detector && settings.vision.enabled && video.readyState >= 2 && video.videoWidth) {
-      try { analyse(); } catch (e) { console.error(e); }
-    } else if (!settings.vision.enabled) { detection = null; renderOverlay(); }
-    const spent = performance.now() - t0;
-    await new Promise(r => setTimeout(r, Math.max(15, 55 - spent)));   // ~15+ reads/s on a recent phone
+    if (video.readyState >= 2 && video.videoWidth) {
+      const vt = video.currentTime;
+      if (vt !== lastVideoT) {
+        lastVideoT = vt; framesSeen++;
+        try { watchDrawPile(); } catch (e) { console.error(e); }
+        if (vc.ready && settings.vision.enabled && !vc.busy) { try { await analyse(vc.mode === 'page'); } catch (e) { console.error(e); vc.busy = false; } }
+      } else framesSame++;
+      if (!settings.vision.enabled && detection) { detection = null; renderOverlay(); }
+    }
+    // a page-mode read already took its time; a worker read runs in parallel – just wait for the next frame
+    await new Promise(r => { const tm = setTimeout(r, video.requestVideoFrameCallback ? 250 : 30); video.requestVideoFrameCallback?.(() => { clearTimeout(tm); r(); }); });
   }
   looping = false;
 }
-function analyse() {
-  const vw = video.videoWidth, vh = video.videoHeight;
-  const roi = settings.vision.roi || [0, 0, 1, 1];
-  const sx = roi[0] * vw, sy = roi[1] * vh, sw = roi[2] * vw, sh = roi[3] * vh;
-  const scale = Math.min(1, 480 / Math.max(sw, sh));
-  work.width = Math.max(40, Math.round(sw * scale)); work.height = Math.max(40, Math.round(sh * scale));
+// the play area in video pixels, plus the draw pile in that area's 0..1 coordinates (cards there are never the discard)
+function visionArea() {
+  const vw = video.videoWidth, vh = video.videoHeight, roi = settings.vision.roi || [0, 0, 1, 1];
+  const ex = [], dr = settings.vision.draw_roi;
+  if (dr) {
+    const x0 = Math.max(0, (dr[0] - roi[0]) / roi[2]), y0 = Math.max(0, (dr[1] - roi[1]) / roi[3]);
+    const x1 = Math.min(1, (dr[0] + dr[2] - roi[0]) / roi[2]), y1 = Math.min(1, (dr[1] + dr[3] - roi[1]) / roi[3]);
+    if (x1 > x0 && y1 > y0) ex.push([x0, y0, x1 - x0, y1 - y0]);
+  }
+  return { roi, sx: roi[0] * vw, sy: roi[1] * vh, sw: roi[2] * vw, sh: roi[3] * vh, exclude: ex };
+}
+async function analyse(blocking) {
+  const t0 = performance.now(), A = visionArea();
+  const scale = Math.min(1, 480 / Math.max(A.sw, A.sh));
+  const W = Math.max(40, Math.round(A.sw * scale)), H = Math.max(40, Math.round(A.sh * scale));
+  if (work.width !== W || work.height !== H) { work.width = W; work.height = H; }
   const ctx = work.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, work.width, work.height);
-  const mat = cv.imread(work);
-  const res = detector.process(mat, settings.vision.stable_frames, settings.vision.instant ? 0.995 : 0);   // 0.995 = shows as 100%
-  mat.delete();
-  if (res.found) res.quad = res.quad.map(([x, y]) => [roi[0] + x * roi[2], roi[1] + y * roi[3]]);
+  ctx.drawImage(video, A.sx, A.sy, A.sw, A.sh, 0, 0, W, H);
+  const img = ctx.getImageData(0, 0, W, H);
+  const grabbed = performance.now(); avg('grab', grabbed - t0);
+  const wantCard = !document.querySelector('[data-pane="teach"]')?.hidden;
+  const p = vc.process(img, settings.vision.stable_frames, settings.vision.instant ? 0.995 : 0, { exclude: A.exclude, force: suspicion.active }, wantCard);
+  const handle = (res) => onReading(res, A.roi, t0);
+  if (blocking) handle(await p); else p.then(handle, (e) => console.error(e));
+}
+function onReading(res, roi, t0) {
+  const map = (q) => q.map(([x, y]) => [roi[0] + x * roi[2], roi[1] + y * roi[3]]);
+  if (res.quad) res.quad = map(res.quad);
+  if (res.deck) res.deck = map(res.deck);
   detection = res;
   const now = performance.now(); frameTimes = frameTimes.filter(t => now - t < 2000).concat(now);
+  avg('read', res.ms || 0); avg('lag', now - t0); perf.n++;
   renderOverlay();
   if (now - lastDebug > 350 || res.new_card) { lastDebug = now; renderAI(); renderChips(); }
-  if (res.new_card) onNewCard(res, detector.lastSymbol ? Uint8Array.from(detector.lastSymbol) : null);
-  if (res.back_seen && !backWarned) { backWarned = true; toast('A face-down card is on the pile – the camera ignores card backs', 'warn'); }
+  autoDrawPile(res);
+  if (res.new_card) onNewCard(res, vc.lastSymbol ? Uint8Array.from(vc.lastSymbol) : null);
+  else feedSuspicion(res);
+  if (res.back_seen && !backWarned) { backWarned = true; toast('A face-down card is on the discard pile – the camera ignores card backs', 'warn'); }
   if (res.found && !res.back) backWarned = false;
-  watchDrawPile(res.motion || 0);
 }
 let backWarned = false;
 
-// ---- draw pile: a hand reaching into the deck area = a card drawn
+// ---- the draw pile, found automatically: a card back that keeps showing away from the discard pile is the deck.
+// Its area is then watched for draws (and the discard reader ignores it). The Draw pile button still overrides it.
+function autoDrawPile(res) {
+  const v = settings.vision;
+  if (!res.deck || !v.draw_auto || (v.draw_roi && !v.draw_roi_auto)) return;
+  const xs = res.deck.map(p => p[0]), ys = res.deck.map(p => p[1]);
+  const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys), pad = 0.35;
+  const roi = [Math.max(0, Math.min(...xs) - w * pad), Math.max(0, Math.min(...ys) - h * pad), 0, 0];
+  roi[2] = Math.min(1 - roi[0], w * (1 + 2 * pad)); roi[3] = Math.min(1 - roi[1], h * (1 + 2 * pad));
+  const old = v.draw_roi;
+  if (old && Math.abs(old[0] + old[2] / 2 - (roi[0] + roi[2] / 2)) < old[2] * 0.25 && Math.abs(old[1] + old[3] / 2 - (roi[1] + roi[3] / 2)) < old[3] * 0.25) return;
+  v.draw_roi = roi.map(x => +x.toFixed(4)); v.draw_roi_auto = true; saveSettings();
+  drawWatch.reset(); dzPrev = null; dzBase = null;
+  toast(old ? 'Draw pile moved – following it' : '📷 Found the draw pile – watching it for draws (▦ Draw to change)', 'ok');
+}
+
+// ---- draw pile: a hand reaching into the deck area and leaving = a card drawn
 const drawWatch = new DrawWatcher();
 const dz = document.createElement('canvas'); dz.width = 48; dz.height = 48;
-let dzPrev = null, dzMotion = 0, lastDraw = null;
-function watchDrawPile(otherMotion) {
+let dzPrev = null, dzBase = null, dzMotion = 0, lastDraw = null, lastPlayT = 0;
+function watchDrawPile() {
   const r = settings.vision.draw_roi;
   if (!r || !settings.vision.draw_detect || !video.videoWidth) { dzPrev = null; return; }
   const vw = video.videoWidth, vh = video.videoHeight, ctx = dz.getContext('2d', { willReadFrequently: true });
@@ -403,16 +452,48 @@ function watchDrawPile(otherMotion) {
   for (let i = 0; i < N; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
   if (dzPrev) { let sum = 0; for (let i = 0; i < N; i++) sum += Math.abs(g[i] - dzPrev[i]); dzMotion = sum / N; }
   dzPrev = g;
+  // what the deck area looks like when nobody touches it – learned slowly, only while it is quiet
+  let base = null;
+  if (!dzBase) dzBase = Float32Array.from(g);
+  else {
+    let sum = 0; for (let i = 0; i < N; i++) sum += Math.abs(g[i] - dzBase[i]); base = sum / N;
+    if (!drawWatch.busy && dzMotion < 1.5) for (let i = 0; i < N; i++) dzBase[i] += (g[i] - dzBase[i]) * 0.05;
+  }
   const st = game.state.status;
   if (st !== 'playing' && st !== 'awaiting_color') return;
-  const out = drawWatch.frame({ motion: dzMotion, other: otherMotion, t: Date.now() });
-  if (out?.kind === 'draw') {
-    const before = game.state.players.map(p => p.cards);
-    if (act(() => game.cameraDraw({ sure: out.sure, conf: out.conf }))) {
-      const who = game.state.players.findIndex((p, i) => p.cards !== before[i]);
-      lastDraw = { t: Date.now(), version: gameVersion };
-      toast(who >= 0 ? `📷 ${pname(who)} drew a card${out.sure ? '' : ' (not sure – check the count)'}` : '📷 Penalty card picked up', out.sure ? 'ok' : 'warn');
-    }
+  // "other" = movement on the DISCARD pile only (not the whole camera view, which includes the draw pile itself)
+  const other = detection?.pile_motion ?? 0;
+  const out = drawWatch.frame({ motion: dzMotion, other, t: Date.now(), base });
+  if (out?.rebase) dzBase = Float32Array.from(g);
+  if (out?.kind === 'draw') pendingDraw = { ...out, end: Date.now(), turn: game.state.turn_seq, pileT: 0 };
+  settleDraw();
+}
+// A reach into the deck is only counted once it's clear the hand didn't just pass over the deck on its way to the
+// discard pile: if the hand goes on to the pile straight away (pile movement within 0.8 s), and a card is played,
+// that was a play, not a draw. Otherwise the draw counts ~0.8 s after the hand left the deck.
+let pendingDraw = null;
+function settleDraw() {
+  const pd = pendingDraw; if (!pd) return;
+  const now = Date.now(), pm = detection?.pile_motion ?? 0;
+  if (!pd.pileT && pm > 5 && now - pd.end < 800) pd.pileT = now;           // the hand went on to the discard pile
+  const played = lastPlayT && lastPlayT >= pd.t0 - 300;
+  if (pd.pileT && played) {
+    pendingDraw = null;
+    const v = { kind: 'draw', player: game.state.last_play?.player ?? null, reason: 'A hand passed over the deck on its way to the pile – not counted as a draw' };
+    game.noteCheck(v); renderHistory();
+    toast('📷 Hand passed over the deck to play – not counted as a draw (tap ＋1 Draw if they did draw)', 'warn');
+    return;
+  }
+  // wait for the hand to reach the pile (up to 2 s) when it went that way; otherwise 0.8 s of a quiet pile is enough
+  if (now - pd.end < (pd.pileT ? 2000 : 800)) return;
+  pendingDraw = null;
+  const sure = pd.sure && !pd.pileT, conf = pd.pileT ? Math.min(pd.conf, 0.45) : pd.conf;
+  const before = game.state.players.map(p => p.cards);
+  if (act(() => game.cameraDraw({ sure, conf }))) {
+    const who = game.state.players.findIndex((p, i) => p.cards !== before[i]);
+    const nowSure = who < 0 || game.state.players[who]?.sure;
+    lastDraw = { t: Date.now(), version: gameVersion };
+    toast(who >= 0 ? `📷 ${pname(who)} drew a card${nowSure ? '' : ' (not sure – check the count)'}` : '📷 Penalty card picked up', nowSure ? 'ok' : 'warn');
   }
 }
 
@@ -457,6 +538,12 @@ function onNewCard(res, symbol) {
   const complete = res.card.value != null || (res.alternatives || []).length > 0;
   const r = complete ? rankReading(res) : { card: res.card, legal: false, conf: 0 };
   const card = r.card, v = settings.vision;
+  // a re-read of the card that is already on top (the pile was nudged, a hand moved away): nothing happened
+  if (pile.top && sameCard(card, pile.top.card) && !pile.lifted && !suspicion.active && !st.violation) return;
+  feedSuspicion(res, r.conf);
+  // the card UNDER the top card is showing again: either it was picked back up, or a hand is over the top card.
+  // That's never asked about or announced from one reading – it goes to the evidence check (SuspicionGate).
+  if (complete && pile.under && sameCard(card, pile.under.card) && pile.top?.by != null && !st.violation) { handleReading(card, r.conf, res.quad, symbol); return; }
   const sure = complete && r.conf >= v.auto_threshold;
   if (!sure || !v.auto_apply) {
     const reason = !complete ? "Couldn't read the symbol – teach it or pick the card" : !r.legal ? `Looks like an illegal play – ${game.checkPlay(card).reason || 'check the card'}`
@@ -467,6 +554,57 @@ function onNewCard(res, symbol) {
   }
   handleReading(card, r.conf, res.quad, symbol);
 }
+
+// ---- fair play: nothing is called cheating from one camera frame
+// A take-back, a switched card or an illegal card has to be seen clearly again and again for ~1.5 s
+// (SuspicionGate). Until then the table shows nothing and the game isn't paused. Evidence that never gets clear
+// becomes an "unsure check" the host can review on the phone – never a warning at a player's seat.
+const suspicion = new SuspicionGate();
+let checks = LS.get('checks', []);             // unsure checks waiting for the host: { id, t, kind, player, card, original, reason, why }
+const saveChecks = () => { LS.set('checks', checks.slice(-30)); renderChecks(); };
+function suspect(kind, d, card, conf, quad, extra = {}) {
+  if (suspicion.active) return;
+  const out = suspicion.start({ kind, d, card, conf, t: Date.now(), placeKnown: extra.placeKnown, ...extra });
+  setChip('chipVision', 'warn', 'Checking…');
+  if (out) resolveSuspicion(out);
+}
+function feedSuspicion(res, conf = null) {
+  if (!suspicion.active) return;
+  if (res.skipped) { const out = suspicion.see({ card: null, t: Date.now() }); if (out) resolveSuspicion(out); return; }   // not a fresh look: no evidence either way
+  const reading = res.found && !res.back && res.card?.value != null ? res.card : null;
+  const out = suspicion.see({ card: reading, conf: conf ?? res.confidence ?? 0, t: Date.now(), top: pile.top?.card, weak: !!(res.weak || res.occluded || res.covered > 0.15) });
+  if (out) resolveSuspicion(out);
+}
+function resolveSuspicion(out) {
+  const d = out.d, n = (i) => pname(i);
+  renderChips();
+  if (out.status === 'cancel') { pile.clearLifted(); if (out.kind === 'illegal' && proposal?.illegal && proposal.status === 'pending') { proposal = null; renderProposal(); } return; }
+  if (out.status === 'uncertain') {
+    pile.clearLifted();
+    const v = out.kind === 'illegal'
+      ? { kind: 'illegal', player: d.player, card: out.card, reason: `Maybe an illegal ${cardLabel(out.card)} by ${n(d.player)}` }
+      : { kind: out.kind, player: d.player, card: out.card, original: d.original, reason: out.kind === 'takeback' ? `Maybe ${n(d.player)} picked their ${cardLabel(d.original)} back up` : `Maybe ${n(d.player)} swapped their ${cardLabel(d.original)} for ${cardLabel(out.card)}` };
+    checks.push({ id: Date.now(), t: Date.now(), ...v, why: out.why, conf: out.conf }); saveChecks();
+    game.noteCheck({ ...v, reason: `${v.reason} – unsure (${out.why})` }); renderHistory();
+    toast('📷 Unsure about the last move – nobody was warned. Review it under the camera if you want.', 'warn');
+    return;
+  }
+  // confirmed: the camera saw it clearly, again and again
+  if (out.kind === 'takeback') {
+    act(() => game.flagViolation({ kind: 'takeback', player: d.player, original: d.original, card: out.card, could_be_play: d.couldBePlay,
+      reason: `${n(d.player)} picked their ${cardLabel(d.original)} back up – put it back` }));
+    if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
+  } else if (out.kind === 'switch') {
+    act(() => game.flagViolation({ kind: 'switch', player: d.player, original: d.original, card: out.card, why: d.why,
+      reason: `${n(d.player)} switched their ${cardLabel(d.original)} for ${cardLabel(out.card)} after it was played` }));
+    if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+  } else if (out.kind === 'illegal') {
+    if (game.state.violation || game.state.current !== d.player) return;    // things moved on
+    act(() => game.flagViolation({ kind: 'illegal', player: d.player, card: out.card, reason: d.reason }));
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60, 40, 60]);
+  }
+}
+
 // a clear reading of the top of the pile
 function handleReading(card, conf, quad, symbol) {
   const st = game.state, viol = st.violation;
@@ -476,17 +614,14 @@ function handleReading(card, conf, quad, symbol) {
     if (viol?.kind === 'illegal' || viol?.kind === 'face_down') act(() => game.resolveViolation('corrected'));   // the illegal card was taken off again
     return;
   }
-  if (d.action === 'putback') { act(() => game.resolveViolation('put_back')); toast(`${n(d.player)} put the ${cardLabel(d.card)} back`, 'ok'); return; }
+  if (d.action === 'putback') { if (viol) { act(() => game.resolveViolation('put_back')); toast(`${n(d.player)} put the ${cardLabel(d.card)} back`, 'ok'); } return; }
   if (d.action === 'takeback') {
-    act(() => game.flagViolation({ kind: 'takeback', player: d.player, original: d.original, card, could_be_play: d.couldBePlay,
-      reason: `${n(d.player)} picked their ${cardLabel(d.original)} back up – put it back` }));
-    if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    // only a suspicion for now – it must be seen clearly for a while before anyone is warned
+    suspect('takeback', d, card, conf, quad, { placeKnown: d.placeKnown });
     return;
   }
   if (d.action === 'switch') {
-    act(() => game.flagViolation({ kind: 'switch', player: d.player, original: d.original, card, why: d.why,
-      reason: `${n(d.player)} switched their ${cardLabel(d.original)} for ${cardLabel(card)} after it was played` }));
-    if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
+    suspect('switch', d, card, conf, quad, { placeKnown: true });
     return;
   }
   if (d.action !== 'play') return;
@@ -500,15 +635,17 @@ function handleReading(card, conf, quad, symbol) {
   try {
     const ev = game.play(card, 'camera', null, { conf: +conf.toFixed(2) });
     proposal = { card, confidence: conf, status: 'applied', symbol, name: cardLabel(card), quad };
+    suspicion.cancel();
     afterGame(ev); proposal.version = gameVersion;
     renderProposal(); if (navigator.vibrate) navigator.vibrate(30);
   } catch (e) {
     camQuad = null;
     if (e instanceof IllegalPlay) {
-      // a clear reading of an illegal card: warn at the player's seat; nothing changes until it's fixed
-      if (conf >= (settings.fair.warn_illegal ?? 0.7)) act(() => game.flagViolation({ kind: 'illegal', player: st.current, card, reason: e.message }));
+      // a clear reading of an illegal card: the host sees it on the phone now; the table only warns the player
+      // once the camera has seen it clearly for a while
       ask(card, conf, `Illegal: ${e.message}`, symbol, { quad, illegal: true });
-      renderProposal(); if (navigator.vibrate) navigator.vibrate([60, 40, 60, 40, 60]);
+      renderProposal();
+      if (conf >= (settings.fair.warn_illegal ?? 0.7)) suspect('illegal', { player: st.current, reason: e.message }, card, conf, quad, { placeKnown: true });
     } else { ask(card, conf, e.message, symbol, { quad }); renderProposal(); }
   }
 }
@@ -540,16 +677,21 @@ function fixLast(card) {
   renderProposal();
 }
 
-// ---- overlay + play-area selection
-let selecting = false, dragStart = null, dragNow = null;
-function selectArea(kind) {
-  selecting = selecting === kind ? false : kind;
+// ---- overlay + pile areas
+// The discard pile and the draw pile are two separate areas. Both can be in the same camera view: the reader
+// never takes a card in the draw pile area for the discard pile, and the draw pile is found by itself when it
+// isn't marked. "Set up piles" walks through marking both by hand.
+let selecting = false, dragStart = null, dragNow = null, guided = false;
+const HINT = { play: 'Drag a box around the DISCARD pile (face-up cards)', draw: 'Drag a box around the DRAW pile (face-down deck) – tap without dragging for automatic' };
+function selectArea(kind, step = '') {
+  selecting = selecting === kind && !step ? false : kind;
   $('btnArea').classList.toggle('on', selecting === 'play'); $('btnDrawArea').classList.toggle('on', selecting === 'draw');
-  $('camHint').hidden = !selecting; $('camHint').textContent = selecting === 'draw' ? 'Drag a box around the draw pile (face-down deck)' : 'Drag a box around the discard pile';
+  $('camHint').hidden = !selecting; $('camHint').textContent = selecting ? `${step}${HINT[selecting]}` : '';
 }
-$('btnArea').onclick = () => selectArea('play');
-$('btnDrawArea').onclick = () => selectArea('draw');
-$('btnRescan').onclick = () => { if (detector) { detector.committed = null; toast('Reading the top card again…'); } };
+$('btnArea').onclick = () => { guided = false; selectArea('play'); };
+$('btnDrawArea').onclick = () => { guided = false; selectArea('draw'); };
+$('btnPiles').onclick = () => { guided = true; selectArea('play', '1/2 · '); };
+$('btnRescan').onclick = () => { if (vc.ready) { vc.rescan(); toast('Reading the top card again…'); } };
 const npos = (e) => { const r = overlay.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; };
 overlay.addEventListener('pointerdown', (e) => { if (!selecting) return; dragStart = dragNow = npos(e); overlay.setPointerCapture(e.pointerId); });
 overlay.addEventListener('pointermove', (e) => { if (dragStart) { dragNow = npos(e); renderOverlay(); } });
@@ -560,17 +702,19 @@ overlay.addEventListener('pointerup', () => {
   dragStart = null; selecting = false; $('btnArea').classList.remove('on'); $('btnDrawArea').classList.remove('on'); $('camHint').hidden = true;
   const tiny = roi[2] < 0.06 || roi[3] < 0.06;
   if (kind === 'draw') {
-    if (tiny) { settings.vision.draw_roi = null; toast('Draw pile watching off'); }
+    if (tiny) { settings.vision.draw_roi = null; settings.vision.draw_roi_auto = false; settings.vision.draw_auto = true; toast('Draw pile: automatic – it is found from the card backs'); }
     else {
-      settings.vision.draw_roi = roi.map(v => +v.toFixed(4)); drawWatch.reset(); dzPrev = null;
+      settings.vision.draw_roi = roi.map(v => +v.toFixed(4)); settings.vision.draw_roi_auto = false; drawWatch.reset(); dzPrev = null; dzBase = null;
       const p = settings.vision.roi;
-      const overlap = p && !(roi[0] > p[0] + p[2] || roi[0] + roi[2] < p[0] || roi[1] > p[1] + p[3] || roi[1] + roi[3] < p[1]);
-      toast(overlap ? 'Draw pile area saved – it overlaps the play area, move the piles apart for reliable reads' : 'Draw pile area saved', overlap ? 'warn' : 'ok');
+      const inside = p && roi[0] >= p[0] && roi[1] >= p[1] && roi[0] + roi[2] <= p[0] + p[2] && roi[1] + roi[3] <= p[1] + p[3];
+      toast(inside ? 'Draw pile saved – it is inside the discard area, which is fine: cards there are never read as plays' : 'Draw pile area saved', 'ok');
     }
+    guided = false;
   } else {
-    if (tiny) { settings.vision.roi = null; toast('Using the whole camera view'); }
-    else { settings.vision.roi = roi.map(v => +v.toFixed(4)); toast('Play area saved', 'ok'); }
-    detector?.reset();
+    if (tiny) { settings.vision.roi = null; toast('Discard pile: using the whole camera view'); }
+    else { settings.vision.roi = roi.map(v => +v.toFixed(4)); toast('Discard pile area saved', 'ok'); }
+    vc?.reset();
+    if (guided) setTimeout(() => selectArea('draw', '2/2 · '), 50);
   }
   saveSettings(); renderOverlay();
 });
@@ -581,48 +725,56 @@ function renderOverlay() {
   const dpr = devicePixelRatio || 1, W = overlay.clientWidth, H = overlay.clientHeight;
   if (overlay.width !== Math.round(W * dpr)) { overlay.width = Math.round(W * dpr); overlay.height = Math.round(H * dpr); }
   const ctx = overlay.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  ctx.font = '800 11px system-ui';
   const roi = settings.vision.roi;
   if (roi) {
     const [x, y, w, h] = roi;
     ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(x * W, y * H, w * W, h * H); ctx.fill('evenodd');
     ctx.setLineDash([7, 5]); ctx.strokeStyle = '#ffcf2e'; ctx.lineWidth = 2; ctx.strokeRect(x * W, y * H, w * W, h * H); ctx.setLineDash([]);
+    ctx.fillStyle = '#ffcf2e'; ctx.fillText('DISCARD PILE', x * W + 4, y * H + 13);
   }
   const dr = settings.vision.draw_roi;
   if (dr) {
-    const [x, y, w, h] = dr, hot = drawWatch.state === 'active';
-    ctx.setLineDash([4, 4]); ctx.strokeStyle = hot ? '#38d27a' : '#3fd0ff'; ctx.lineWidth = 2; ctx.strokeRect(x * W, y * H, w * W, h * H); ctx.setLineDash([]);
-    ctx.font = '800 11px system-ui'; ctx.fillStyle = hot ? '#38d27a' : '#3fd0ff'; ctx.fillText(hot ? 'DRAW PILE · hand in' : 'DRAW PILE', x * W + 4, y * H + 13);
+    const [x, y, w, h] = dr, st = drawWatch.state, col = st === 'active' ? '#38d27a' : st === 'covered' ? '#ffb020' : '#3fd0ff';
+    ctx.setLineDash([4, 4]); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(x * W, y * H, w * W, h * H); ctx.setLineDash([]);
+    ctx.fillStyle = col; ctx.fillText(`DRAW PILE${settings.vision.draw_roi_auto ? ' (auto)' : ''}${st === 'active' ? ' · hand in' : st === 'covered' ? ' · covered' : ''}`, x * W + 4, y * H + 13);
   }
   if (dragStart && dragNow) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(dragStart[0] * W, dragStart[1] * H, (dragNow[0] - dragStart[0]) * W, (dragNow[1] - dragStart[1]) * H); }
   const d = detection;
+  const poly = (q) => { ctx.beginPath(); q.forEach(([x, y], i) => (i ? ctx.lineTo(x * W, y * H) : ctx.moveTo(x * W, y * H))); ctx.closePath(); ctx.stroke(); };
+  const tag = (q, label, col) => { const tw = ctx.measureText(label).width, [lx, ly] = q[0]; ctx.fillStyle = col; ctx.fillRect(lx * W, Math.max(0, ly * H - 20), tw + 10, 18); ctx.fillStyle = '#000'; ctx.fillText(label, lx * W + 5, Math.max(13, ly * H - 7)); };
+  if (d?.deck && !dr) { ctx.setLineDash([3, 3]); ctx.strokeStyle = '#3fd0ff'; ctx.lineWidth = 2; poly(d.deck); ctx.setLineDash([]); }
+  ctx.font = '800 12px system-ui';
   if (d?.found) {
-    const col = d.back ? '#8888aa' : CONF_COLOR[confClass(d.confidence)];
-    ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath();
-    d.quad.forEach(([x, y], i) => (i ? ctx.lineTo(x * W, y * H) : ctx.moveTo(x * W, y * H))); ctx.closePath(); ctx.stroke();
-    const label = d.back ? 'CARD BACK – ignored' : `${cardName(d.card)} ${Math.round(d.confidence * 100)}%`;
-    ctx.font = '800 12px system-ui'; const tw = ctx.measureText(label).width;
-    const [lx, ly] = d.quad[0];
-    ctx.fillStyle = col; ctx.fillRect(lx * W, Math.max(0, ly * H - 20), tw + 10, 18); ctx.fillStyle = '#000'; ctx.fillText(label, lx * W + 5, Math.max(13, ly * H - 7));
+    const col = d.back ? '#8888aa' : d.occluded ? '#ffb020' : CONF_COLOR[confClass(d.confidence)];
+    ctx.strokeStyle = col; ctx.lineWidth = 3; poly(d.quad);
+    tag(d.quad, d.back ? 'CARD BACK – ignored' : d.occluded ? `${cardName(d.card)} · hand in the way` : `${cardName(d.card)} ${Math.round(d.confidence * 100)}%${d.covered ? ' · partly covered' : ''}`, col);
+  } else if (d?.occluded && d.quad && d.card) {
+    // the top card is under a hand: shown where it was, dashed – it is NOT a new card and NOT gone
+    ctx.setLineDash([6, 4]); ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 2; poly(d.quad); ctx.setLineDash([]);
+    tag(d.quad, `${cardName(d.card)} · covered`, '#ffb020');
   }
-  $('camStats').textContent = stream ? `${video.videoWidth}×${video.videoHeight} · vision ${(frameTimes.length / 2).toFixed(1)} fps${d ? ` · ${d.ms} ms` : ''}${d?.moving ? ' · movement…' : ''}` : '';
+  $('camStats').textContent = stream ? `${video.videoWidth}×${video.videoHeight} · vision ${(frameTimes.length / 2).toFixed(1)} fps · ${perf.read.toFixed(0)} ms read · ${perf.lag.toFixed(0)} ms lag${vc?.mode === 'page' ? ' · (no worker)' : ''}${d?.moving ? ' · movement…' : ''}` : '';
 }
 new ResizeObserver(renderOverlay).observe(overlay);
 
 function setMeter(id, v) { const el = $(id), pct = v == null ? 0 : Math.round(v * 100); el.style.width = pct + '%'; el.className = v == null || confClass(v) === 'ok' ? '' : confClass(v); $(id + 'V').textContent = v == null ? '–' : pct + '%'; }
 function renderAI() {
   const d = detection;
-  if (!d?.found) { $('aiName').textContent = d?.partial ? 'Card only partly in view – ignored' : d?.moving ? 'Waiting for stillness…' : 'No card visible'; ['mColor', 'mValue', 'mAll'].forEach(i => setMeter(i, null)); $('aiAlt').textContent = ''; return; }
-  if (d.back) { $('aiName').textContent = 'Card back (face down) – not a playable card'; ['mColor', 'mValue', 'mAll'].forEach(i => setMeter(i, null)); $('aiAlt').textContent = `Back match ${Math.round((d.back_conf || 0) * 100)}%`; detector.renderCard($('aiCard')); return; }
+  if (!d?.found) { $('aiName').textContent = d?.hidden ? `Top card hidden (a hand?) – still ${cardName(d.card)}` : d?.partial ? 'Card only partly in view – ignored' : d?.moving ? 'Waiting for stillness…' : 'No card visible'; ['mColor', 'mValue', 'mAll'].forEach(i => setMeter(i, null)); $('aiAlt').textContent = ''; return; }
+  if (d.back) { $('aiName').textContent = 'Card back (face down) – not a playable card'; ['mColor', 'mValue', 'mAll'].forEach(i => setMeter(i, null)); $('aiAlt').textContent = `Back match ${Math.round((d.back_conf || 0) * 100)}%`; vc.renderCard($('aiCard')); return; }
   $('aiName').textContent = cardName(d.card);
   setMeter('mColor', d.color_conf); setMeter('mValue', d.value_conf); setMeter('mAll', d.confidence);
-  detector.renderCard($('aiCard'));
-  if (!detector.renderSymbol($('aiSym'))) $('aiSym').getContext('2d').clearRect(0, 0, 99, 99);
+  vc.renderCard($('aiCard'));
+  if (!vc.renderSymbol($('aiSym'))) $('aiSym').getContext('2d').clearRect(0, 0, 99, 99);
   const alt = (d.alternatives || []).map(a => `${LABELS[a.value]} ${Math.round(a.score * 100)}`).join(' · ');
   $('aiAlt').textContent = d.card.value == null ? `Symbol not recognised${alt ? ' – closest: ' + alt : ''}` : alt ? 'Matches: ' + alt : '';
 }
 function renderChips() {
   const fps = frameTimes.length / 2;
-  setChip('chipVision', !cv ? 'warn' : !stream ? 'bad' : !settings.vision.enabled ? 'bad' : 'ok', !cv ? 'Loading…' : !stream ? 'Camera off' : !settings.vision.enabled ? 'Vision off' : `${fps.toFixed(0)} fps`);
+  if (suspicion.active) { setChip('chipVision', 'warn', 'Checking…'); return; }
+  const ready = vc?.ready;
+  setChip('chipVision', !ready ? 'warn' : !stream ? 'bad' : !settings.vision.enabled ? 'bad' : 'ok', !ready ? 'Loading…' : !stream ? 'Camera off' : !settings.vision.enabled ? 'Vision off' : `${fps.toFixed(0)} fps`);
 }
 setInterval(renderChips, 1000);
 
@@ -637,8 +789,8 @@ function renderTeach() {
   }).join('');
 }
 $('teachGrid').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-teach]'); if (!b || !detector) return;
-  try { detector.teach(b.dataset.teach); saveTemplates(); toast(`Learned “${LABELS[b.dataset.teach] || 'card back'}”`, 'ok'); if (navigator.vibrate) navigator.vibrate(20); }
+  const b = e.target.closest('[data-teach]'); if (!b || !vc.ready) return;
+  try { vc.teach(b.dataset.teach); saveTemplates(); toast(`Learned “${LABELS[b.dataset.teach] || 'card back'}”`, 'ok'); if (navigator.vibrate) navigator.vibrate(20); }
   catch (err) { toast(err.message, 'bad'); }
 });
 $('btnClearTpl').onclick = () => { if (templates && confirm('Forget the symbols you taught? The built-in deck stays.')) { templates.clear(); saveTemplates(); } };
@@ -730,7 +882,7 @@ $('players').addEventListener('click', (e) => {
   else if (t.dataset.win) { if (confirm(`${game.state.players[+t.dataset.win].name} won this round?`)) act(() => game.declareWinner(+t.dataset.win)); }
   else if (t.dataset.turn) act(() => game.setCurrent(+t.dataset.turn));
 });
-function newRound() { proposal = null; renderProposal(); detector?.markCommittedCurrent(); act(() => game.newRound()); }
+function newRound() { proposal = null; renderProposal(); suspicion.cancel(); vc?.markCommittedCurrent(); act(() => game.newRound()); }
 $('btnDraw').onclick = () => act(() => game.draw(1));
 $('btnPass').onclick = () => {
   const g = game.state, p = g.players[g.current];
@@ -827,7 +979,7 @@ $('numPlayers').oninput = () => renderNameInputs();
 const names = () => [...document.querySelectorAll('#nameInputs input.nm')].map((i, k) => i.value.trim() || `Player ${k + 1}`);
 $('btnStartGame').onclick = () => {
   if (game.state.turns > 0 && !confirm('Start a new game? Scores reset.')) return;
-  proposal = null; renderProposal(); detector?.markCommittedCurrent();
+  proposal = null; renderProposal(); suspicion.cancel(); vc?.markCommittedCurrent();
   if (act(() => game.setup(names(), +$('startCards').value || 7, true, ghostsChosen()), 'New game – flip the first card')) showTab('play');
 };
 $('btnRename').onclick = () => {
@@ -1038,10 +1190,11 @@ const AUDIT_TEXT = {
   uno_called: (a, n) => `UNO called for ${n(a.player)}`, win_check: (a, n) => `? ${n(a.player)} might have won – asked`, win_confirmed: (a, n) => `✓ ${n(a.player)} confirmed winner`,
   win_rejected: (a, n) => `✗ ${n(a.player)} still had ${a.cards} card${a.cards > 1 ? 's' : ''}`, win: (a, n) => `🏆 ${n(a.player)} won round ${a.round}`, win_manual: (a, n) => `🏆 ${n(a.player)} declared winner by hand`,
   color: (a, n) => `Colour ${a.color}${a.source === 'voice' ? ' 🎤' : ''}`, pass: (a, n) => `${n(a.player)} passed${a.drew ? '' : ' without a recorded draw'}`, timeout: (a, n) => `⏱ ${n(a.player)} timed out`,
+  check: (a, n) => `❔ ${a.reason}`, check_reviewed: (a, n) => `✓ Unsure check (${n(a.player)}) reviewed: ${a.how === 'fine' ? 'it was fine' : 'it was a real problem'}`,
   undo: (a) => `↶ Undo${a.undid ? ` (${a.undid}${a.card ? ' ' + cardName(a.card) : ''})` : ''}`, redo: () => '↷ Redo', set_turn: (a, n) => `Turn set to ${n(a.player)}`,
   set_top_card: (a) => `Top card set to ${cardName(a.card)}`, set_color: (a) => `Colour set to ${a.color}`, new_round: (a) => `— Round ${a.round} —`, setup: () => '— New game —', bad_start: () => 'Wild +4 flipped as first card – reflip',
 };
-const WARN_KINDS = new Set(['override', 'violation', 'violation_resolved', 'amend', 'amend_refused', 'count_unsure', 'uno_check', 'win_check', 'win_rejected', 'undo', 'redo', 'set_turn', 'set_top_card', 'adjust_cards', 'win_manual']);
+const WARN_KINDS = new Set(['check', 'check_reviewed', 'override', 'violation', 'violation_resolved', 'amend', 'amend_refused', 'count_unsure', 'uno_check', 'win_check', 'win_rejected', 'undo', 'redo', 'set_turn', 'set_top_card', 'adjust_cards', 'win_manual']);
 let historyWarnOnly = false;
 function renderHistory() {
   const box = $('history'); if (!box || $('historyCard').hidden) return;
@@ -1051,6 +1204,24 @@ function renderHistory() {
 }
 $('btnHistory').onclick = () => { $('historyCard').hidden = !$('historyCard').hidden; $('btnHistory').classList.toggle('on', !$('historyCard').hidden); renderHistory(); };
 $('histWarn').onchange = (e) => { historyWarnOnly = e.target.checked; renderHistory(); };
+
+// ---- unsure checks: the camera thought something might be wrong but couldn't be sure. Only the host sees these.
+function renderChecks() {
+  const el = $('checks'); if (!el) return;
+  const list = checks.slice(-3).reverse();
+  el.hidden = !list.length;
+  el.innerHTML = list.map(c => `<div class="ck"><span class="t">❔ ${esc(c.reason)}<small>Unsure – ${esc(c.why || 'not clear enough')} · ${new Date(c.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · nobody was warned</small></span>
+    <button class="btn sm primary" data-ck="fine" data-id="${c.id}">It was fine ✓</button><button class="btn sm" data-ck="flag" data-id="${c.id}">It was wrong</button></div>`).join('')
+    + (checks.length > 3 ? `<div class="muted small">${checks.length - 3} more in the event history <button class="btn sm ghost" data-ck="clear">Clear all</button></div>` : '');
+}
+$('checks').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-ck]'); if (!b) return;
+  if (b.dataset.ck === 'clear') { checks.forEach(c => game.reviewCheck(c, 'fine')); checks = []; saveChecks(); renderHistory(); return; }
+  const c = checks.find(x => String(x.id) === b.dataset.id); if (!c) return;
+  game.reviewCheck(c, b.dataset.ck === 'fine' ? 'fine' : 'flagged');
+  checks = checks.filter(x => x !== c); saveChecks(); renderHistory();
+  if (b.dataset.ck === 'flag') toast('Logged as a real problem. Use ↶ Undo (or fix the count) if the move needs taking back.', 'warn');
+});
 
 // ======================================================================= voice colour for wild cards
 let voiceState = null;    // { state, text, msg } – shown on the phone and the table
@@ -1062,7 +1233,25 @@ const voice = new VoiceColor({
     if (act(() => game.chooseColor(color, 'voice'))) toast(`🎤 Heard “${text}” → ${color.toUpperCase()}`, 'ok');
   },
   onUpdate: (u) => { voiceState = u; renderVoice(); broadcastSoon(); },
+  onStatus: () => renderMic(),
 });
+// the microphone indicator in the header: is voice on, allowed, listening?
+function renderMic() {
+  const st = voice.status, on = settings.voice.enabled;
+  const [cls, text] = st === 'unsupported' ? ['bad', '🎤 n/a'] : !on ? ['off', '🎤 Off'] : st === 'blocked' ? ['bad', '🎤 Blocked'] : st === 'nomic' ? ['bad', '🎤 No mic'] : st === 'offline' ? ['bad', '🎤 Offline']
+    : st === 'listening' ? ['ok', '🎤 Listening'] : ['ok', '🎤 Ready'];
+  setChip('chipMic', cls, text);
+  $('chipMic').classList.toggle('live', st === 'listening');
+  const msg = { unsupported: 'This browser has no speech recognition – tap colours instead.', blocked: 'Microphone blocked: allow it for this site in the browser settings, then tap 🎤.', nomic: 'No microphone found.', offline: 'Speech recognition needs an internet connection on this phone.', listening: 'Listening now…', idle: on ? 'Ready – it listens only while a wild colour is being chosen.' : 'Off' }[st] || '';
+  if ($('voStatus')) $('voStatus').textContent = msg;
+}
+$('chipMic').onclick = async () => {
+  if (settings.voice.enabled && (voice.status === 'blocked' || voice.status === 'nomic' || voice.status === 'offline')) {
+    try { await voice.permit(); voice.setStatus('idle'); toast('Microphone ready', 'ok'); voiceSync(); } catch { toast('Still blocked – allow the microphone for this site in the browser settings', 'bad'); }
+    return;
+  }
+  showTab('settings'); $('voEnabled')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+};
 const voiceToken = () => `${game.state.round}:${game.state.play_id}`;
 function voiceSync() {
   const g = game.state, chooser = g.players[g.pending_color?.player];
@@ -1089,15 +1278,27 @@ $('voEnabled').onchange = async (e) => {
   if (e.target.checked) {
     try { await voice.permit(); } catch { toast('Microphone permission denied – allow it in the browser settings', 'bad'); e.target.checked = false; return; }
   }
-  settings.voice.enabled = e.target.checked; saveSettings(); renderVoiceSettings(); voiceSync();
+  settings.voice.enabled = e.target.checked; saveSettings(); renderVoiceSettings(); voiceSync(); renderMic(); listMics();
 };
+async function listMics() {
+  try {
+    const devs = (await navigator.mediaDevices?.enumerateDevices?.() || []).filter(d => d.kind === 'audioinput');
+    const sel = $('voDevice'), cur = sel.value;
+    sel.innerHTML = '<option value="">Default microphone</option>' + devs.filter(d => d.deviceId && d.deviceId !== 'default').map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Microphone ${i + 1}`)}</option>`).join('');
+    sel.value = cur;
+  } catch {}
+}
 $('voLang').onchange = (e) => { settings.voice.lang = e.target.value; voice.lang = e.target.value; saveSettings(); };
 $('btnVoiceTest').onclick = async () => {
   if (!voiceSupported()) { toast('No speech recognition in this browser', 'bad'); return; }
   try { await voice.permit(); } catch { toast('Microphone permission denied', 'bad'); return; }
+  listMics();
+  // the level bar proves the microphone hears you; recognition itself uses the phone's default microphone
+  let stopMeter = null;
+  try { stopMeter = await micMeter((l) => { $('voLevel').style.width = Math.round(Math.min(1, l * 1.6) * 100) + '%'; }, $('voDevice').value || null); } catch {}
   const t = new VoiceColor({ lang: settings.voice.lang, onColor: (c, text) => { $('voTest').textContent = `Heard “${text}” → ${c.toUpperCase()} ✓`; },
-    onUpdate: (u) => { if (u.state !== 'heard') $('voTest').textContent = u.state === 'listening' ? `Listening… ${u.text || ''}` : (u.msg || ''); } });
-  t.start('test'); setTimeout(() => t.stop(), 9000);
+    onUpdate: (u) => { if (u.state !== 'heard') $('voTest').textContent = u.state === 'listening' ? `Listening… say a colour ${u.text ? `– “${u.text}”` : ''}` : (u.msg || ''); } });
+  t.start('test'); setTimeout(() => { t.stop(); stopMeter?.(); $('voLevel').style.width = '0'; }, 9000);
 };
 
 // ======================================================================= tabs + boot
@@ -1109,7 +1310,7 @@ function showTab(name) {
 }
 $('tabbar').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
 
-renderGame(); renderPlayersTab(); renderTable(); renderSettings(); renderChips(); syncTimer(false); renderQuickPick(); renderGhosts(); renderAlert(); renderVoiceSettings();
+renderGame(); renderPlayersTab(); renderTable(); renderSettings(); renderChips(); syncTimer(false); renderQuickPick(); renderGhosts(); renderAlert(); renderVoiceSettings(); renderMic(); renderChecks();
 {
   const fromHash = location.hash.replace('#', '').trim();
   const code = fromHash || LS.get('code', '');
@@ -1119,3 +1320,6 @@ renderGame(); renderPlayersTab(); renderTable(); renderSettings(); renderChips()
 if (new URLSearchParams(location.search).get('autostart') === '1') startCamera();
 window.__unoBooted = true;   // tells the boot guard in phone.html that every button is wired up
 export { game, settings, handleReading, onNewCard };   // handy for debugging and the browser tests
+
+// test hook (only with ?debug in the address): lets the automated gameplay tests read the game state
+if (/[?&]debug\b/.test(location.search)) window.__uno = { get game() { return game; }, vc, perf, drawWatch, get detection() { return detection; }, get checks() { return checks; }, get proposal() { return proposal; }, suspicion, voice, settings, renderChecks };

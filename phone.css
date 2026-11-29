@@ -182,3 +182,15 @@ table.score { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-s
 .log.history { max-height: 320px; } .log.history li { color: var(--muted); } .log.history li.w { color: #ffd27a; }
 .log.history time { font: 11px ui-monospace, Menlo, monospace; opacity: .6; margin-right: 6px; }
 #btnHistory { float: right; }
+
+/* fair play: unsure checks the host can review (never shown on the table) */
+.checks { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: linear-gradient(90deg, rgba(63,208,255,.14), var(--bg2)); }
+.checks[hidden] { display: none; }
+.checks .ck { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.checks .ck .t { flex: 1; min-width: 160px; }
+.checks .ck .t small { display: block; color: var(--muted); }
+.mic-meter { height: 8px; border-radius: 6px; background: var(--bg2); border: 1px solid var(--line); overflow: hidden; margin: 6px 0; }
+.mic-meter span { display: block; height: 100%; width: 0; background: #2fd27a; transition: width .08s linear; }
+.chip.live .dot { animation: micPulse 1s ease-in-out infinite; }
+@keyframes micPulse { 50% { box-shadow: 0 0 10px var(--ok); transform: scale(1.3); } }
+.dot.off { background: var(--muted); box-shadow: none; }

@@ -297,8 +297,22 @@ export class Game {
     if (this.state.status === 'round_over' || this.state.status === 'awaiting_start_card') return [];
     const owed = Object.entries(this.state.owed || {}).filter(([, k]) => k > 0).map(([i]) => +i);
     const who = owed.length ? owed[0] : this.state.current;
-    return this.draw(1, who, { source: 'camera', sure: sure && owed.length <= 1, conf, why: 'a draw the camera was not sure about' });
+    // a second reach into the deck on the same turn (no penalty to pick up) is allowed by some house rules,
+    // but it's also what tidying the deck looks like: count it, but don't trust the count
+    const again = !owed.length && this.drewThisTurn();
+    return this.draw(1, who, { source: 'camera', sure: sure && owed.length <= 1 && !again, conf,
+      why: again ? 'a second draw on the same turn – check it' : 'a draw the camera was not sure about' });
   }
+
+  // A fair-play check the camera wasn't sure about. Logged for the host to review – never shown as a warning on
+  // the table and never pauses the game. v: { kind, player, card?, original?, reason }
+  noteCheck(v) {
+    const { kind: vkind, ...rest } = v;
+    this.log('check', { ...rest, vkind, card: v.card ? { color: v.card.color, value: v.card.value } : undefined, original: v.original ? { color: v.original.color, value: v.original.value } : undefined });
+    return [];
+  }
+  // the host reviewed an unsure check: 'fine' (nothing wrong) or 'flagged'
+  reviewCheck(v, how) { this.log('check_reviewed', { vkind: v.kind, player: v.player, how }); return []; }
 
   // ------------------------------------------------------------ winner / UNO confirmation
   confirmWin() {

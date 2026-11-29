@@ -17,7 +17,7 @@
 // Boot guard (plain script, runs even if phone.js fails). On iPad/iPhone there is no console, so if the app
 // can't start – a missing/half-uploaded file, an old cached copy, a JS error – show it on screen with a fix button.
 (function () {
-  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'watch.js', 'voice.js', 'link.js', 'qrcode.mjs', 'phone.css', 'theme.css', 'peerjs.min.js'];
+  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'vision-client.js', 'vision.worker.js', 'deck.js', 'watch.js', 'voice.js', 'link.js', 'qrcode.mjs', 'phone.css', 'theme.css', 'peerjs.min.js'];
   var errors = [], box = null;
   function show(title) {
     if (!document.body) { document.addEventListener('DOMContentLoaded', function () { show(title); }); return; }
@@ -41,7 +41,7 @@
     var t = e.target;
     if (t && t !== window && (t.src || t.href)) {
       var f = (t.src || t.href).split('/').pop().split('?')[0];
-      errors.push(t.type === 'module' ? 'Could not load ' + f + ' or a file it needs (cards.js, game.js, vision.js, watch.js, voice.js, link.js, geometry.js). Check they are all on GitHub.' : 'Could not load ' + f);
+      errors.push(t.type === 'module' ? 'Could not load ' + f + ' or a file it needs (cards.js, game.js, vision.js, vision-client.js, vision.worker.js, deck.js, watch.js, voice.js, link.js, geometry.js). Check they are all on GitHub.' : 'Could not load ' + f);
     }
     else errors.push((e.message || 'Error') + (e.filename ? '  (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : ''));
     show(window.__unoBooted ? 'Something went wrong' : "UNO LIVE couldn't start");
@@ -64,6 +64,7 @@
   <div class="chips">
     <button class="chip" id="chipTable"><span class="dot"></span><span>Table</span></button>
     <span class="chip" id="chipVision"><span class="dot"></span><span>Vision</span></span>
+    <button class="chip" id="chipMic" title="Voice colour for wild cards"><span class="dot"></span><span>🎤 Off</span></button>
   </div>
 </header>
 <div class="stripe"></div>
@@ -77,9 +78,10 @@
     <p class="muted small" id="cvStatus">Loading vision engine…</p>
   </div>
   <div class="cam-tools" id="camTools" hidden>
-    <button class="btn sm" id="btnArea">▭ Play area</button>
-    <button class="btn sm" id="btnDrawArea">▦ Draw pile</button>
-    <button class="btn sm ghost" id="btnRescan">↻ Re-read</button>
+    <button class="btn sm" id="btnPiles" title="Mark the discard pile, then the draw pile">🎯 Piles</button>
+    <button class="btn sm" id="btnArea">▭ Discard</button>
+    <button class="btn sm" id="btnDrawArea">▦ Draw</button>
+    <button class="btn sm ghost" id="btnRescan" title="Read the top card again">↻</button>
     <button class="btn sm ghost" id="btnCamStop">■</button>
   </div>
   <div class="cam-hint" id="camHint" hidden>Drag a box around the discard pile</div>
@@ -88,6 +90,7 @@
 
 <div class="proposal" id="proposal" hidden></div>
 <div class="alert" id="alert" hidden></div>
+<div class="checks" id="checks" hidden></div>
 
 <main id="panes">
   <!-- PLAY -->
@@ -262,6 +265,9 @@
       <label class="check"><input type="checkbox" id="voEnabled"> Listen for the colour when a Wild / Wild +4 is played</label>
       <label>Language <select id="voLang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="en-AU">English (AU)</option><option value="es-ES">Español</option><option value="fr-FR">Français</option><option value="de-DE">Deutsch</option></select></label>
       <div class="row"><button class="btn sm" id="btnVoiceTest" type="button">Test microphone</button><span class="muted small" id="voTest"></span></div>
+      <div class="mic-meter"><span id="voLevel"></span></div>
+      <label>Microphone (for the level test) <select id="voDevice"><option value="">Default microphone</option></select></label>
+      <p class="muted small" id="voStatus"></p>
       <p class="muted small" id="voSupport"></p>
       <p class="muted small">The player says “red”, “yellow”, “green” or “blue”. If it hears two colours or nothing clear, the table asks them to say it again – it never guesses. You can always tap the colour instead. Uses the phone's microphone.</p>
     </div>

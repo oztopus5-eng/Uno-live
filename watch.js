@@ -11,6 +11,11 @@
 //
 // DrawWatcher – watches movement in the draw-pile area. A hand reaching in, staying a moment and leaving
 // = one card taken from the deck. It returns a confidence; unsure draws make the player's count unsure.
+// It only decides once the deck area looks like the deck again (a hand resting on the deck is "covered", not a draw).
+//
+// SuspicionGate – nothing is ever announced as cheating from one camera frame. A take-back / switch / illegal
+// reading must be seen again and again, clearly, for a while. Weak or short-lived evidence ends as 'uncertain'
+// (logged for the host to review) – never as an accusation on the table.
 import { WILD_VALUES } from './cards.js';
 
 export const sameCard = (a, b) => !!(a && b && a.value === b.value && (WILD_VALUES.includes(a.value) || a.color === b.color));
@@ -77,7 +82,8 @@ export class PileWatcher {
       const couldBePlay = !!ctx?.isLegal?.(card);
       if (place !== false || !couldBePlay) {
         this.lifted = { card: top.card, by: top.by, t };
-        return { action: 'takeback', player: top.by, original: top.card, couldBePlay };
+        // placeKnown: the card under was seen at this very spot. Without that it can't be more than "unsure"
+        return { action: 'takeback', player: top.by, original: top.card, couldBePlay, placeKnown: place === true };
       }
     }
     if (this.lifted) {
@@ -97,35 +103,92 @@ export class PileWatcher {
 }
 
 export class DrawWatcher {
+  // thr: motion level (mean abs difference 0..255) that means "a hand is in the deck area"
+  // settleMs: how long the area must be quiet before deciding; coverThr: how different from the empty deck the
+  // area may still look once it is quiet (more = a hand is still resting on the deck, or the deck was moved)
   constructor(o = {}) {
-    this.o = { thr: 6, startFrames: 2, settleFrames: 4, minMs: 250, maxMs: 6000, cooldownMs: 400, ...o };
+    this.o = { thr: 6, startFrames: 2, settleFrames: 4, settleMs: 200, minMs: 250, maxMs: 6000, cooldownMs: 400, coverThr: 16, maxCoverMs: 5000, ...o };
     this.reset();
   }
-  reset() { this.state = 'idle'; this.hot = 0; this.cold = 0; this.t0 = 0; this.tLast = 0; this.frames = 0; this.crossFrames = 0; this.peak = 0; this.coolUntil = 0; }
-  // motion: mean abs frame difference in the draw zone (0..255); other: same for the discard zone
-  frame({ motion, other = 0, t = Date.now() }) {
+  reset() { this.state = 'idle'; this.hot = 0; this.cold = 0; this.t0 = 0; this.tLast = 0; this.frames = 0; this.crossFrames = 0; this.peak = 0; this.coolUntil = 0; this.coveredSince = 0; }
+  // motion: mean abs frame difference in the draw zone (0..255); other: same for the discard pile
+  // base (optional): mean abs difference between the draw zone now and the zone when nobody touched it
+  frame({ motion, other = 0, t = Date.now(), base = null }) {
     const o = this.o, hot = motion > o.thr;
     if (this.state === 'idle') {
       if (t < this.coolUntil) return null;
       this.hot = hot ? this.hot + 1 : 0;
-      if (this.hot >= o.startFrames) { this.state = 'active'; this.t0 = t; this.frames = this.hot; this.crossFrames = 0; this.peak = motion; this.cold = 0; }
+      if (this.hot >= o.startFrames) { this.state = 'active'; this.t0 = t; this.tLast = t; this.frames = this.hot; this.crossFrames = 0; this.peak = motion; this.cold = 0; this.coveredSince = 0; this.coveredMs = 0; }
       return null;
     }
     // active: a hand is in the draw area
     this.frames++; this.peak = Math.max(this.peak, motion);
     if (other > o.thr) this.crossFrames++;
-    if (hot) { this.cold = 0; this.tLast = t; }
-    else if (++this.cold >= o.settleFrames) {
-      const dur = (this.tLast || t) - this.t0, cross = this.crossFrames / Math.max(1, this.frames);
-      this.state = 'idle'; this.hot = 0; this.coolUntil = t + o.cooldownMs;
-      if (dur < o.minMs || dur > o.maxMs) return { kind: 'ignored', dur, why: dur < o.minMs ? 'too quick – a brush past the deck' : 'too long – someone was shuffling or tidying' };
-      // movement in the discard area at the same time = a hand passing over, not a clear draw
-      let conf = 1;
-      if (cross > 0.5) conf *= 0.45; else if (cross > 0.2) conf *= 0.75;
-      if (dur > 3000) conf *= 0.7;
-      return { kind: 'draw', dur, conf: +conf.toFixed(2), sure: conf >= 0.7 };
+    if (hot) { this.cold = 0; this.tLast = t; this.coveredSince = 0; return this.tooLong(t); }
+    if (++this.cold < o.settleFrames || t - this.tLast < o.settleMs) return this.tooLong(t);
+    // quiet – but is the deck uncovered again? A hand resting on the deck is quiet too.
+    if (base != null && base > o.coverThr) {
+      if (!this.coveredSince) this.coveredSince = t;
+      this.coveredMs = Math.max(this.coveredMs || 0, t - this.coveredSince);
+      if (t - this.coveredSince < o.maxCoverMs) { this.state = 'covered'; return null; }
+      // it never went back to looking like the deck: the deck was moved or tidied – not a draw anyone can be sure of
+      this.end(t);
+      return { kind: 'ignored', why: 'the deck area changed and stayed changed (deck moved?)', rebase: true };
     }
-    if (t - this.t0 > o.maxMs * 1.5) { this.state = 'idle'; this.hot = 0; this.coolUntil = t + o.cooldownMs; return { kind: 'ignored', why: 'movement never settled' }; }
+    const dur = (this.tLast || t) - this.t0, cross = this.crossFrames / Math.max(1, this.frames);
+    this.end(t);
+    if (dur < o.minMs) return { kind: 'ignored', dur, why: 'too quick – a brush past the deck' };
+    if (dur > o.maxMs) return { kind: 'ignored', dur, why: 'too long – someone was shuffling or tidying' };
+    // movement on the discard pile at the same time = a hand passing over, not a clear draw
+    let conf = 1;
+    if (cross > 0.5) conf *= 0.45; else if (cross > 0.2) conf *= 0.75;
+    if (dur > 3000) conf *= 0.7;
+    // the hand rested on the deck for a while: maybe it took a card, maybe it was just resting there
+    if (this.coveredMs >= 1000) conf *= 0.6;
+    return { kind: 'draw', dur, t0: this.t0, covered: this.coveredMs, conf: +conf.toFixed(2), sure: conf >= 0.7 };
+  }
+  tooLong(t) {
+    if (t - this.t0 > this.o.maxMs * 1.5) { this.end(t); return { kind: 'ignored', why: 'movement never settled' }; }
     return null;
   }
+  end(t) { this.state = 'idle'; this.hot = 0; this.cold = 0; this.coveredSince = 0; this.coolUntil = t + this.o.cooldownMs; }
+  get busy() { return this.state !== 'idle'; }
+}
+
+// Collects evidence for one suspicious reading (take-back, switched card, illegal card) over time.
+//   start(s)  s: { kind, card, conf, t, placeKnown }
+//   see(reading)  every camera frame: { card, conf, t, hidden?, weak? } – the same card again adds evidence;
+//                 the official top card showing again means it was a misread / a hand in the way: 'cancel'
+//   → null (still collecting) | { status: 'confirm' | 'uncertain' | 'cancel', ...summary }
+export class SuspicionGate {
+  constructor(o = {}) { this.o = { holdMs: 1500, minReads: 4, minConf: 0.85, giveUpMs: 4500, ...o }; this.s = null; }
+  get active() { return !!this.s; }
+  start(s) {
+    this.s = { ...s, t0: s.t, reads: 1, confs: [s.conf], lastSeen: s.t };
+    return this.check(s.t);
+  }
+  see({ card, conf = 0, t = Date.now(), top = null, weak = false }) {
+    const s = this.s; if (!s) return null;
+    if (card && sameCard(card, s.card) && !weak) { s.reads++; s.confs.push(conf); s.lastSeen = t; }
+    else if (card && top && sameCard(card, top) && !weak && conf >= 0.6) { return this.finish('cancel', t, 'the official top card is showing again'); }
+    return this.check(t);
+  }
+  check(t) {
+    const s = this.s, o = this.o; if (!s) return null;
+    const age = t - s.t0, mean = s.confs.reduce((a, b) => a + b, 0) / s.confs.length, low = Math.min(...s.confs);
+    const strong = s.reads >= o.minReads && mean >= o.minConf && low >= o.minConf - 0.15;
+    if (age >= o.holdMs && strong && s.placeKnown !== false) return this.finish('confirm', t);
+    if (age >= o.giveUpMs) {
+      // a couple of fair sightings: worth a look by the host. Hardly anything: a misread, not an event at all.
+      if (s.reads < 2 || mean < 0.6) return this.finish('cancel', t, 'never seen clearly – a misread or a hand in the way');
+      return this.finish('uncertain', t, !strong ? 'the camera never saw it clearly enough' : 'the camera could not tell where the card came from');
+    }
+    return null;
+  }
+  finish(status, t, why = '') {
+    const s = this.s; this.s = null;
+    const mean = s.confs.reduce((a, b) => a + b, 0) / s.confs.length;
+    return { status, why, kind: s.kind, card: s.card, d: s.d, reads: s.reads, conf: +mean.toFixed(2), ms: t - s.t0 };
+  }
+  cancel() { this.s = null; }
 }
