@@ -3,7 +3,8 @@ import { cardSVG, cardName, HEX, COLORS, WILD_VALUES, ALL_VALUES, LABELS } from 
 import { interfaceSize, fitCorners, rotateCorners, scaleCorners, moveCorners, isConvexQuad } from './geometry.js';
 import { Game, GameError, normalizeCard, cardLabel } from './game.js';
 import { createVision } from './vision.js';
-import { PhoneLink } from './link.js';
+import { PhoneLink, GhostHub } from './link.js';
+import qrcode from './qrcode.mjs';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -21,6 +22,7 @@ const DEFAULTS = {
   projection: { corners: [[0.06, 0.08], [0.94, 0.08], [0.94, 0.92], [0.06, 0.92]], margin: 4, seat_offset: 0, seat_direction: 1, ui_scale: 1,
     hub: 'ring', show_shape_outline: true, screen: [1180, 820], mode: 'game', calib_pattern: 'grid' },
   timer: { enabled: true, seconds: 5, sound: true },
+  ghost: { seconds: 20 },
   sound: { enabled: true, volume: 0.7 },
   camera: { facing: 'environment', res: 1280 },
 };
@@ -57,7 +59,8 @@ link.on('message', (m) => {
   if (m.type === 'corners' && Array.isArray(m.corners)) { settings.projection.corners = m.corners; saveSettings(); if (!dragging) { corners = m.corners.map(c => [...c]); drawHandles(); } broadcast(); }
 });
 function broadcast() {
-  link.send({ type: 'state', state: { game: game.view(), settings: { table: settings.table, projection: settings.projection, timer: settings.timer, sound: settings.sound }, calibration_mode: calibrationMode, timer: timerView() } });
+  link.send({ type: 'state', state: { game: game.view(), settings: { table: settings.table, projection: settings.projection, timer: settings.timer, sound: settings.sound }, calibration_mode: calibrationMode, timer: timerView(), ghosts: ghostStatusMap() } });
+  sendGhosts();
 }
 $('codeForm').onsubmit = (e) => { e.preventDefault(); const c = $('codeInput').value.trim(); if (c) { LS.set('code', c.toUpperCase()); link.connect(c); } };
 $('chipTable').onclick = () => showTab('settings');
@@ -70,13 +73,120 @@ function afterGame(events = []) {
   LS.set('game', { state: game.state });
   events.forEach(addLog);
   link.send({ type: 'events', events, game: game.view() });
+  pruneGhosts();
+  if (events.length) for (const conn of ghostSeat.keys()) hub.send(conn, { type: 'events', events });
   broadcast();
-  renderGame(); renderPlayersTab();
+  renderGame(); renderPlayersTab(); renderGhosts();
 }
 function act(fn, okMsg) {
   try { const ev = fn(); afterGame(ev); if (okMsg) toast(okMsg, 'ok'); return true; }
   catch (e) { toast(e.message, 'bad'); return false; }
 }
+
+// ======================================================================= ghost players (remote)
+// A ghost is a seat with no physical cards. Their device dials this phone's engine directly (GhostHub);
+// the engine deals them a private virtual hand, and only their own device ever receives it.
+const hub = new GhostHub();
+const ghostTokens = LS.get('ghostTokens', {});        // seat → token remembered on the remote device
+const ghostSeat = new Map();                           // live connection → seat
+const saveTokens = () => LS.set('ghostTokens', ghostTokens);
+const ghostOnline = (i) => [...ghostSeat.values()].includes(+i);
+function ghostStatusMap() { const o = {}; game.state.players.forEach((p, i) => { if (p.ghost) o[i] = ghostOnline(i); }); return o; }
+const defaultName = (n, i) => !n || n === `Player ${i + 1}`;
+function ghostUrl() { const u = new URL('ghost.html', location.href); const q = new URLSearchParams(location.search); q.delete('autostart'); u.search = q.toString(); u.hash = link.code || ''; return u.href; }
+function ghostPacket(seat) {
+  const g = game.state;
+  return { type: 'view', seat, game: game.view(), hand: game.handOf(seat), timer: timerView(), drew: g.drew_seq === (g.turn_seq || 0), online: ghostStatusMap() };
+}
+function sendGhosts() { for (const [conn, seat] of ghostSeat) hub.send(conn, ghostPacket(seat)); }
+function pruneGhosts() {
+  const P = game.state.players;
+  let changed = false;
+  for (const k of Object.keys(ghostTokens)) if (!P[k]?.ghost) { delete ghostTokens[k]; changed = true; }
+  if (changed) saveTokens();
+  for (const [conn, seat] of ghostSeat) if (!P[seat]?.ghost) { hub.send(conn, { type: 'kicked', msg: 'The host turned your seat back into a table seat.' }); ghostSeat.delete(conn); }
+}
+function ghostLeft(seat) {
+  if (seat == null || ghostOnline(seat)) return;
+  link.send({ type: 'ghost', seat, online: false });
+  toast(`👻 ${game.state.players[seat]?.name} disconnected – they can rejoin with the same link`, 'warn');
+  broadcast(); renderGame(); renderGhosts();
+}
+hub.on('status', () => renderGhosts());
+hub.on('close', (conn) => { const seat = ghostSeat.get(conn); ghostSeat.delete(conn); ghostLeft(seat); });
+hub.on('message', ({ conn, msg: m }) => {
+  if (!m || typeof m !== 'object') return;
+  const P = game.state.players;
+  if (m.type === 'join') {
+    const token = String(m.token || '').slice(0, 64); if (!token) return;
+    let seat = Object.keys(ghostTokens).map(Number).find(i => ghostTokens[i] === token && P[i]?.ghost);
+    const free = P.map((p, i) => i).filter(i => P[i].ghost && !ghostTokens[i]);
+    if (seat == null) {
+      if (m.seat != null && free.includes(+m.seat)) seat = +m.seat;
+      else if (free.length === 1 && m.seat == null) seat = free[0];
+    }
+    if (seat == null) {
+      const seats = P.map((p, i) => ({ seat: i, name: p.name, free: free.includes(i) })).filter(x => P[x.seat].ghost);
+      hub.send(conn, { type: 'seats', seats, msg: !seats.length ? "The host hasn't made a ghost seat yet – ask them to tick 👻 next to a seat on their phone." : !free.length ? 'Every ghost seat is taken. Ask the host to free yours (Players tab → Free seat).' : 'Pick your seat' });
+      return;
+    }
+    for (const [c, s2] of ghostSeat) if (s2 === seat && c !== conn) { hub.send(c, { type: 'kicked', msg: 'You joined this seat from another device.' }); ghostSeat.delete(c); try { c.close(); } catch {} }
+    const wasOnline = ghostOnline(seat);
+    ghostTokens[seat] = token; saveTokens(); ghostSeat.set(conn, seat);
+    const nm = String(m.name || '').trim().slice(0, 24);
+    if (nm && defaultName(P[seat].name, seat)) { try { game.rename(seat, nm); } catch {} LS.set('game', { state: game.state }); renderPlayersTab(); }
+    hub.send(conn, { type: 'welcome', seat, name: P[seat].name });
+    if (!wasOnline) { link.send({ type: 'ghost', seat, online: true }); toast(`👻 ${P[seat].name} joined remotely`, 'ok'); }
+    broadcast(); renderGame(); renderGhosts();
+    return;
+  }
+  if (m.type === 'ping') { hub.send(conn, { type: 'pong', t: m.t }); return; }
+  const seat = ghostSeat.get(conn);
+  if (seat == null) { hub.send(conn, { type: 'error', msg: 'Join a seat first' }); return; }
+  const run = (fn) => {
+    try { afterGame(fn()); }
+    catch (e) { hub.send(conn, { type: 'error', msg: e.message }); hub.send(conn, ghostPacket(seat)); }
+  };
+  if (m.type === 'play') run(() => game.ghostPlay(seat, Math.floor(+m.index), m.color && COLORS.includes(m.color) ? m.color : null));
+  else if (m.type === 'draw') run(() => game.ghostDraw(seat));
+  else if (m.type === 'pass') run(() => game.ghostPass(seat));
+  else if (m.type === 'color') run(() => game.ghostColor(seat, m.color));
+  else if (m.type === 'uno') run(() => game.callUno(seat));
+});
+function renderGhosts() {
+  const box = $('ghostInvite'); if (!box) return;
+  const P = game.state.players, seats = P.map((p, i) => i).filter(i => P[i].ghost);
+  if (!link.code) box.innerHTML = '<p class="muted small">Connect to the table first (Setup tab). Ghost players join with the same room code.</p>';
+  else {
+    const url = ghostUrl();
+    if (box.dataset.url !== url) {
+      const q = qrcode(0, 'M'); q.addData(url); q.make();
+      box.dataset.url = url;
+      box.innerHTML = `<div class="ghost-invite"><div class="ghost-qr">${q.createSvgTag({ cellSize: 6, margin: 2, scalable: true })}</div>
+        <div><div class="muted small">Room code</div><div class="ghost-code">${esc(link.code)}</div><div class="muted small ghost-url">${esc(url.replace(/^https?:\/\//, ''))}</div>
+        <div class="row"><button class="btn sm primary" id="btnGhostShare" type="button">Send invite</button><button class="btn sm" id="btnGhostCopy" type="button">Copy link</button></div></div></div>`;
+      $('btnGhostShare').onclick = async () => { try { if (navigator.share) await navigator.share({ title: 'Join my UNO LIVE game', text: 'Join our UNO table as a ghost player 👻', url }); else throw 0; } catch (e) { if (e?.name !== 'AbortError') copyGhost(url); } };
+      $('btnGhostCopy').onclick = () => copyGhost(url);
+    }
+  }
+  $('ghostHub').textContent = !link.code ? '' : { ready: 'Open for remote players', reconnecting: 'Reconnecting…', off: 'Off' }[hub.status] || hub.status;
+  $('ghostSeats').innerHTML = !seats.length ? '<p class="muted small">No ghost seats yet. Tick 👻 next to a seat above, then Start new game or Apply.</p>'
+    : seats.map(i => { const on = ghostOnline(i), tok = !!ghostTokens[i];
+      return `<div class="ghost-row"><span class="dot ${on ? 'ok' : tok ? 'warn' : 'bad'}"></span><b>${esc(P[i].name)}</b><span class="muted small">${on ? 'online' : tok ? 'offline – can rejoin' : 'waiting to join'} · ${P[i].cards} cards</span>${tok ? `<button class="btn sm ghost" data-free="${i}" type="button">Free seat</button>` : ''}</div>`; }).join('');
+  if (document.activeElement !== $('gSeconds')) $('gSeconds').value = settings.ghost.seconds;
+  $('gSecondsV').textContent = settings.ghost.seconds + ' s';
+}
+function copyGhost(url) { navigator.clipboard?.writeText(url).then(() => toast('Invite link copied', 'ok'), () => prompt('Copy this link', url)); }
+$('ghostSeats').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-free]'); if (!b) return;
+  const i = +b.dataset.free;
+  if (!confirm(`Free ${game.state.players[i].name}'s seat so someone else (or a new device) can join it?`)) return;
+  delete ghostTokens[i]; saveTokens();
+  for (const [c, s2] of ghostSeat) if (s2 === i) { hub.send(c, { type: 'kicked', msg: 'The host freed your seat. Rejoin to take it again.' }); ghostSeat.delete(c); }
+  ghostLeft(i); renderGhosts();
+});
+$('gSeconds').oninput = (e) => { settings.ghost.seconds = +e.target.value; saveSettings(); renderGhosts(); };
+link.on('status', () => { hub.setCode(link.code); renderGhosts(); });
 
 // ======================================================================= turn timer
 // The countdown is run here, by the game engine – the table only draws it. When it reaches zero the
@@ -104,7 +214,8 @@ function syncTimer(send = true) {
   const run = timerShouldRun();
   if (!run) { T.running = false; T.paused = false; }
   else if (seq !== T.seq || !T.running) {        // new turn (or timer just switched on): start fresh
-    T.seq = seq; T.total = Math.round(Math.max(1, +settings.timer.seconds || 5) * 1000);
+    const ghostTurn = !!game.state.players[game.state.current]?.ghost;   // remote players get longer turns
+    T.seq = seq; T.total = Math.round(Math.max(1, ghostTurn ? (+settings.ghost.seconds || 20) : (+settings.timer.seconds || 5)) * 1000);
     T.deadline = now + T.total; T.running = true; T.paused = false; T.graceUntil = 0;
   }
   if (T.running) {
@@ -407,7 +518,7 @@ const EVENT_TEXT = {
   skip: (e, n) => `${n(e.player)} is skipped`, reverse: (e) => `Direction: ${e.direction === 1 ? 'clockwise' : 'counter-clockwise'}`,
   draw: (e, n) => `${n(e.player)} draws ${e.n}`, color: (e) => `Colour → ${e.color}`, uno: (e, n) => `${n(e.player)}: UNO!`,
   win: (e, n) => `🏆 ${n(e.player)} wins`, new_round: (e) => `Round ${e.round}`, setup: () => 'New game', undo: () => 'Undo', redo: () => 'Redo',
-  discard_set: (e) => `Top card set to ${cardName(e.card)}`, timeout: (e, n) => `⏱ ${n(e.player)} ran out of time – skipped`,
+  discard_set: (e) => `Top card set to ${cardName(e.card)}`, ghost: (e, n) => `👻 ${n(e.player)} is ${e.on ? 'now a remote seat' : 'back at the table'}`, timeout: (e, n) => `⏱ ${n(e.player)} ran out of time – skipped`,
 };
 function addLog(e) {
   const f = EVENT_TEXT[e.kind]; if (!f || e.test) return;
@@ -429,7 +540,7 @@ function renderGame() {
   $('roundInfo').textContent = `Round ${g.round}${g.turns ? ` · ${g.turns} turns` : ''}`;
   $('players').innerHTML = P.map((p, i) => `<div class="prow ${i === g.current && g.status !== 'round_over' ? 'current' : ''} ${g.winner === i ? 'winner' : ''}">
     <div class="seat" data-turn="${i}">${i + 1}</div>
-    <div class="pname" data-turn="${i}">${esc(p.name)}${p.cards === 1 ? '<span class="uno-badge">UNO</span>' : ''}<small>${p.wins} 🏆${i === g.next && g.status === 'playing' ? ' · next' : ''}</small></div>
+    <div class="pname" data-turn="${i}">${p.ghost ? `<span class="ghost-badge ${ghostOnline(i) ? 'on' : ''}" title="Remote ghost player">👻</span>` : ''}${esc(p.name)}${p.cards === 1 ? '<span class="uno-badge">UNO</span>' : ''}<small>${p.wins} 🏆${i === g.next && g.status === 'playing' ? ' · next' : ''}</small></div>
     <div class="pctl"><button class="mini" data-adj="${i}" data-d="-1">−</button><b>${p.cards}</b><button class="mini" data-adj="${i}" data-d="1">+</button><button class="mini" data-uno="${i}">UNO</button><button class="mini" data-win="${i}">🏆</button></div></div>`).join('');
   $('btnUndo').disabled = !g.can_undo; $('btnRedo').disabled = !g.can_redo; $('btnPass').disabled = g.status !== 'playing';
 }
@@ -520,25 +631,30 @@ $('qpFix').onclick = () => { qpFix = !qpFix; renderQuickPick(); };
 // ======================================================================= players tab
 function renderPlayersTab() {
   const g = game.state;
-  if (!document.activeElement?.closest('#nameInputs') && document.activeElement !== $('numPlayers')) { $('numPlayers').value = g.players.length; renderNameInputs(g.players.map(p => p.name)); }
+  if (!document.activeElement?.closest('#nameInputs') && document.activeElement !== $('numPlayers')) { $('numPlayers').value = g.players.length; renderNameInputs(g.players.map(p => p.name), g.players.map(p => !!p.ghost)); }
   if (document.activeElement !== $('startCards')) $('startCards').value = g.starting_cards;
   $('scoreBody').innerHTML = g.players.map((p, i) => `<tr><td><b>${esc(p.name)}</b></td><td>${p.wins}</td><td>${p.points}</td><td><input type="number" data-pts="${i}" placeholder="+0"><button class="btn sm" data-addpts="${i}">Add</button></td></tr>`).join('');
 }
-function renderNameInputs(names) {
+function renderNameInputs(names, ghosts) {
   const n = Math.max(2, Math.min(10, +$('numPlayers').value || 2));
-  const cur = [...document.querySelectorAll('#nameInputs input')].map(i => i.value);
-  $('nameInputs').innerHTML = Array.from({ length: n }, (_, i) => `<input maxlength="24" placeholder="Player ${i + 1}" value="${esc((names || cur)[i] ?? '')}">`).join('');
+  const cur = [...document.querySelectorAll('#nameInputs input.nm')].map(i => i.value);
+  const curG = ghostsChosen();
+  $('nameInputs').innerHTML = Array.from({ length: n }, (_, i) => `<div class="name-row"><input class="nm" maxlength="24" placeholder="Player ${i + 1}" value="${esc((names || cur)[i] ?? '')}">` +
+    `<label class="ghost-tog" title="Remote ghost player"><input type="checkbox" data-ghostchk ${(ghosts || curG)[i] ? 'checked' : ''}><span>👻</span></label></div>`).join('');
 }
+const ghostsChosen = () => [...document.querySelectorAll('#nameInputs [data-ghostchk]')].map(c => c.checked);
 $('numPlayers').oninput = () => renderNameInputs();
-const names = () => [...document.querySelectorAll('#nameInputs input')].map((i, k) => i.value.trim() || `Player ${k + 1}`);
+const names = () => [...document.querySelectorAll('#nameInputs input.nm')].map((i, k) => i.value.trim() || `Player ${k + 1}`);
 $('btnStartGame').onclick = () => {
   if (game.state.turns > 0 && !confirm('Start a new game? Scores reset.')) return;
   proposal = null; renderProposal(); detector?.markCommittedCurrent();
-  if (act(() => game.setup(names(), +$('startCards').value || 7), 'New game – flip the first card')) showTab('play');
+  if (act(() => game.setup(names(), +$('startCards').value || 7, true, ghostsChosen()), 'New game – flip the first card')) showTab('play');
 };
 $('btnRename').onclick = () => {
   const n = names(); if (n.length !== game.state.players.length) { toast('Changing the number of players needs a new game', 'warn'); return; }
-  n.forEach((name, i) => { if (name !== game.state.players[i].name) act(() => game.rename(i, name)); }); toast('Names updated', 'ok');
+  n.forEach((name, i) => { if (name !== game.state.players[i].name) act(() => game.rename(i, name)); });
+  ghostsChosen().forEach((on, i) => { if (on !== !!game.state.players[i].ghost) act(() => game.setGhost(i, on)); });
+  toast('Players updated', 'ok');
 };
 $('scoreBody').addEventListener('click', (e) => {
   const b = e.target.closest('[data-addpts]'); if (!b) return;
@@ -690,7 +806,7 @@ function showTab(name) {
 }
 $('tabbar').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
 
-renderGame(); renderPlayersTab(); renderTable(); renderSettings(); renderChips(); syncTimer(false); renderQuickPick();
+renderGame(); renderPlayersTab(); renderTable(); renderSettings(); renderChips(); syncTimer(false); renderQuickPick(); renderGhosts();
 {
   const fromHash = location.hash.replace('#', '').trim();
   const code = fromHash || LS.get('code', '');

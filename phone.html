@@ -17,7 +17,7 @@
 // Boot guard (plain script, runs even if phone.js fails). On iPad/iPhone there is no console, so if the app
 // can't start – a missing/half-uploaded file, an old cached copy, a JS error – show it on screen with a fix button.
 (function () {
-  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'link.js', 'phone.css', 'theme.css', 'peerjs.min.js'];
+  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'link.js', 'qrcode.mjs', 'phone.css', 'theme.css', 'peerjs.min.js'];
   var errors = [], box = null;
   function show(title) {
     if (!document.body) { document.addEventListener('DOMContentLoaded', function () { show(title); }); return; }
@@ -147,7 +147,15 @@
         <label>Starting cards <input type="number" id="startCards" min="1" max="20" value="7"></label>
       </div>
       <div id="nameInputs" class="name-inputs"></div>
-      <div class="row"><button class="btn primary" id="btnStartGame">Start new game</button><button class="btn" id="btnRename">Rename only</button></div>
+      <p class="muted small">Tick 👻 to make a seat a remote ghost player (someone joining from anywhere on their own phone or computer).</p>
+      <div class="row"><button class="btn primary" id="btnStartGame">Start new game</button><button class="btn" id="btnRename">Apply without restarting</button></div>
+    </div>
+    <div class="card-lite" id="ghostCard">
+      <h4>👻 Ghost players <span class="muted small" id="ghostHub"></span></h4>
+      <p class="muted small">Remote players scan this or open the link. Their cards are virtual and only appear on their own device; the projector shows them face down at their seat.</p>
+      <div id="ghostInvite"></div>
+      <div id="ghostSeats"></div>
+      <label>Seconds per ghost turn <input type="range" id="gSeconds" min="5" max="60" step="1"> <b id="gSecondsV"></b></label>
     </div>
     <div class="card-lite">
       <h4>Scoreboard</h4>

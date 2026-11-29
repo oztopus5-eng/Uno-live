@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0b0b12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<title>UNO LIVE · Ghost player</title>
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="ghost.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="u">U</span><span class="n">N</span><span class="o">O</span><span class="live">LIVE</span><span class="gh">👻 GHOST</span></div>
+  <div class="chip" id="chip"><span class="dot"></span><span id="chipText">Offline</span></div>
+</header>
+
+<main id="join">
+  <div class="panel">
+    <div class="ghost-big">👻</div>
+    <h1>Join a table remotely</h1>
+    <p class="muted">Play a real UNO table from anywhere. Your cards stay on this screen; the table sees them face down at your seat.</p>
+    <form id="joinForm">
+      <label>Your name <input id="nameIn" maxlength="24" autocomplete="nickname" placeholder="e.g. Jordan" required></label>
+      <label>Room code <input id="codeIn" maxlength="6" autocapitalize="characters" autocomplete="off" placeholder="ABC123" required></label>
+      <button class="btn primary big" id="btnJoin">Join game</button>
+    </form>
+    <p class="muted small" id="joinMsg"></p>
+    <div id="seatList"></div>
+  </div>
+</main>
+
+<main id="game" hidden>
+  <section class="seats" id="seats"></section>
+  <section class="board" id="board">
+    <div class="deck" id="deck"><div class="cardbox back"></div><span>DECK</span></div>
+    <div class="pile-wrap"><div class="ring" id="ring"></div><div class="pile" id="pile"></div></div>
+    <div class="info">
+      <div class="turn" id="turnText">–</div>
+      <div class="sub" id="subText"></div>
+      <div class="timer" id="timer"><i id="timerBar"></i><b id="timerNum"></b></div>
+    </div>
+  </section>
+  <section class="actions">
+    <button class="btn act draw" id="btnDraw">DRAW</button>
+    <button class="btn act pass" id="btnPass">PASS</button>
+    <button class="btn act uno" id="btnUno">UNO!</button>
+  </section>
+  <section class="hand-wrap"><div class="hand-label"><span id="handLabel">Your hand</span><span class="muted small" id="handHint"></span></div><div class="hand" id="hand"></div></section>
+</main>
+
+<div class="sheet" id="colorSheet" hidden>
+  <div class="sheet-box">
+    <h3>Pick a colour</h3>
+    <div class="colors" id="colorBtns"></div>
+    <button class="btn ghost" id="colorCancel">Cancel</button>
+  </div>
+</div>
+<div class="fx" id="fx"></div>
+<div class="toasts" id="toasts"></div>
+
+<script src="peerjs.min.js"></script>
+<script type="module" src="ghost.js"></script>
+</body>
+</html>

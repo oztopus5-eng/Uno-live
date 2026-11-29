@@ -59,6 +59,8 @@ function onMessage(m) {
     if (S) { S.game = m.game; relayout(S); }
     const drawn = new Set(m.events.filter(e => e.kind === 'draw' && e.forced).map(e => e.player));
     m.events.filter(e => !(e.kind === 'skip' && drawn.has(e.player))).forEach(onEvent);
+  } else if (m.type === 'ghost') {
+    if (S) { S.ghosts = { ...(S.ghosts || {}), [m.seat]: !!m.online }; fxGhostLink(m.seat, !!m.online); }
   } else if (m.type === 'sound_test') {
     sfx.play('uno');
   } else if (m.type === 'new_code') {
@@ -181,6 +183,8 @@ const SKIP_ICON = (() => {
   for (let y = 0; y < n; y++) { let row = ''; for (let x = 0; x < n; x++) { const dx = x - 11, dy = y - 11, d = Math.hypot(dx, dy); const ring = d <= r && d >= r - 3; const slash = Math.abs(dx + dy) <= 1.6 && d < r - 1; row += ring || slash ? '#' : '.'; } rows.push(row); }
   return rows;
 })();
+const GHOST_ICON = ['..####..', '.######.', '##..#..#', '##..#..#', '########', '########', '########', '#.##.##.', '#..#..#.'];
+const GHOST_EYES = ['........', '........', '..##..##', '..##..##', '........', '........', '........', '........', '........'];
 const REV_ARROW = ['...#....', '...##...', '########', '#########', '########', '...##...', '...#....'];
 
 // Shapes rasterised directly at any angle (pixel-perfect, unlike rotating a bitmap).
@@ -212,6 +216,13 @@ function drawSprite(spr, x, y, angDeg = 0, scale = 1, alpha = 1, ax = 0.5, ay = 
   ctx.drawImage(spr, -Math.round(spr.width * ax), -Math.round(spr.height * ay));
   ctx.restore();
 }
+function drawSpriteXY(spr, x, y, angDeg, sx, sy, alpha = 1) {
+  if (!spr || alpha <= 0 || !sx || !sy) return;
+  ctx.save(); ctx.globalAlpha = Math.min(1, alpha);
+  ctx.translate(Math.round(x), Math.round(y)); if (angDeg) ctx.rotate(angDeg * Math.PI / 180); ctx.scale(sx, sy);
+  ctx.drawImage(spr, -Math.round(spr.width / 2), -Math.round(spr.height / 2));
+  ctx.restore();
+}
 const text = (str, scale, color, outline = '#000') => textSprite(str, scale, color, outline, 2);
 
 // card art → small pixel raster
@@ -228,7 +239,7 @@ function cardRaster(card, chosen, w) {
 function ensureDiscardRaster() {
   const g = S?.game; if (!g?.discard || !L) return;
   const chosen = WILD_VALUES.includes(g.discard.value) ? g.active_color : null;
-  cardRaster(g.discard, chosen, Math.round(L.R * 1.1)); cardRaster(g.discard, chosen, 14); cardRaster(null, null, 10);
+  cardRaster(g.discard, chosen, Math.round(L.R * 1.1)); cardRaster(g.discard, chosen, 14); cardRaster(g.discard, chosen, 22); cardRaster(null, null, 10); cardRaster(null, null, 14);
 }
 
 // ================================================================ animated state
@@ -246,6 +257,9 @@ const seatFx = {};                        // seat → { dim, knock, t0 } visual 
 const queue = [];                         // major effects waiting their turn
 let queueFree = 0;                        // time the next major effect may start
 let stars = [];
+let RAINBOW = null;                       // wild: rainbow wave before the chosen colour { t0, dur, maxR }
+let flashT0 = 0, flashDur = 1, flashAmp = 0, flashCol = '#fff';
+const plateW = {};                        // seat → last drawn plate width (art px)
 
 function makeStars() {
   stars = Array.from({ length: 55 }, () => ({ x: Math.random() * L.cw, y: Math.random() * L.ch, p: Math.random() * 6.28, s: 0.4 + Math.random() }));
@@ -264,6 +278,55 @@ function major(lead, fn) {
   if (start <= now + 0.001) fn(); else queue.push({ at: start, fn });
 }
 function shake(amp, ms) { if (minimal()) return; shakeAmp = amp; shakeUntil = performance.now() + ms; }
+function flash(col, amp, ms) { if (minimal()) return; flashCol = col; flashAmp = amp; flashT0 = performance.now(); flashDur = ms; }
+// expanding pixel shockwave ring (eases out, fades)
+function shockwave(x, y, col, maxR = 30, dur = 0.6, th = 2, delay = 0) {
+  addFx(dur, (t, k) => ringBurst(x, y, 2 + maxR * (1 - Math.pow(1 - k, 3)), col, Math.min(1, (1 - k) * 1.4), th), delay);
+}
+function pixelLine(ax, ay, bx, by, w = 1) {
+  const n = Math.max(1, Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay))));
+  for (let i = 0; i <= n; i++) ctx.fillRect(Math.round(ax + (bx - ax) * i / n - w / 2), Math.round(ay + (by - ay) * i / n - w / 2), w, w);
+}
+// jagged pixel lightning that re-strikes ~20× a second
+function lightning(x0, y0, x1, y1, col, dur = 0.5, delay = 0) {
+  let pts = null, seed = -1;
+  const len = Math.hypot(x1 - x0, y1 - y0) || 1, nx = -(y1 - y0) / len, ny = (x1 - x0) / len;
+  addFx(dur, (t, k) => {
+    const sd = Math.floor(t * 20);
+    if (sd !== seed) {
+      seed = sd; pts = [[x0, y0]];
+      for (let j = 1; j < 9; j++) { const f = j / 9, off = (Math.random() - 0.5) * len * 0.16 * Math.sin(f * Math.PI); pts.push([x0 + (x1 - x0) * f + nx * off, y0 + (y1 - y0) * f + ny * off]); }
+      pts.push([x1, y1]);
+    }
+    const a = popAlpha(k, 0.02, 0.45) * (sd % 3 === 2 ? 0.5 : 1);
+    ctx.globalAlpha = a; ctx.fillStyle = col;
+    for (let j = 1; j < pts.length; j++) pixelLine(pts[j - 1][0], pts[j - 1][1], pts[j][0], pts[j][1], 3);
+    ctx.fillStyle = '#ffffff';
+    for (let j = 1; j < pts.length; j++) pixelLine(pts[j - 1][0], pts[j - 1][1], pts[j][0], pts[j][1], 1);
+    ctx.globalAlpha = 1;
+  }, delay);
+}
+// chunky pixel debris with gravity
+function debris(x, y, n, colors, speed = 120) {
+  if (minimal()) n = Math.round(n * 0.25);
+  for (let i = 0; i < n; i++) { const a = Math.random() * Math.PI * 2, v = speed * (0.4 + Math.random()); parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 30, g: 140, life: 0.8 + Math.random() * 0.6, t: 0, c: colors[i % colors.length], s: 2 + (Math.random() < 0.4 ? 1 : 0) }); }
+}
+// both-sides centre text so everyone around the table can read it
+function centerText(str, scale, colorAt, dur, { off = null, delay = 0, wobble = 0 } = {}) {
+  [0, 180].forEach(rot => addFx(dur, (t, k) => {
+    const [cx, cy] = L.center, o = off ?? (L.R + 26), col = typeof colorAt === 'function' ? colorAt(t) : colorAt;
+    const spr = text(str, scale, col);
+    drawSprite(spr, cx, cy + (rot ? -o - spr.height / 2 + 7 : o + spr.height / 2 - 7), rot + Math.sin(t * 14) * wobble * Math.max(0, 1 - k * 1.5), easeOutBack(k / 0.22), popAlpha(k, 0.06, 0.2));
+  }, delay));
+}
+const ghostSeat = (i) => !!S?.game?.players?.[i]?.ghost;
+const ghostOnline = (i) => !!S?.ghosts?.[i];
+// where a ghost's face-down cards fan out: beside the plate, along the edge
+function fanPos(i) {
+  const s = seat(i), a = s.angle * Math.PI / 180, n = Math.min(10, S.game.players[i]?.cards || 0);
+  const d = (plateW[i] || 40) / 2 + 8 + n * 1.5;
+  return [s.x + Math.cos(a) * d, s.y + Math.sin(a) * d];
+}
 
 // seat helpers (art px)
 const seat = (i) => L?.seats[i] || { x: L.center[0], y: L.center[1], angle: 0, nx: 0, ny: 1 };
@@ -280,11 +343,7 @@ function onEvent(e) {
   switch (e.kind) {
     case 'play': {
       if (TM) TM.running = false;                  // stop the countdown the moment a card lands
-      sfx.play('play');
-      const col = e.card && !WILD_VALUES.includes(e.card.value) ? GLOW[e.card.color] : '#ffffff';
-      ringKick = performance.now();
-      const [cx, cy] = L.center;
-      burst(cx, cy, 26, [col, '#fff'], 70, 0.6);
+      if (e.ghost) major(0.6, () => fxPlay(e, true)); else fxPlay(e, false);
       break;
     }
     case 'skip': major(1.0, () => fxSkip(e.player)); break;
@@ -301,8 +360,55 @@ function onEvent(e) {
     case 'uno': major(1.0, () => fxUno(e.player)); break;
     case 'win': major(4.5, () => fxWin(e.player)); break;
     case 'start': case 'new_round': major(1.0, () => fxBanner(e.kind === 'start' ? "LET'S PLAY!" : `ROUND ${e.round ?? ''}`, '#ffffff', 'start')); break;
-    case 'turn': if (!minimal()) sfx.play('turn'); break;
+    case 'turn': {
+      if (!minimal()) sfx.play('turn');
+      const i = e.player; if (i == null || !L.seats[i]) break;
+      seatFx[i] = { ...(seatFx[i] || {}), pop: performance.now() + 250 };
+      const s = seat(i); shockwave(s.x, s.y, PURPLE, 18 + L.ts * 4, 0.55, 1, 0.25);
+      break;
+    }
+    case 'setup': case 'new_round': {
+      const t = performance.now();
+      g.players.forEach((_, i) => { seatFx[i] = { enter: t + 200 + i * 110 }; });
+      break;
+    }
   }
+}
+
+function fxPlay(e, ghost) {
+  const i = e.player, s = seat(i), [cx, cy] = L.center;
+  const col = e.card && !WILD_VALUES.includes(e.card.value) ? GLOW[e.card.color] : '#ffffff';
+  const [sx, sy] = ghost ? fanPos(i) : inward(s, L.plateH * 0.6);
+  const dur = ghost ? 0.62 : 0.34, w = ghost ? 22 : 14;
+  cardRaster(e.card, null, w); cardRaster(null, null, w);
+  if (!ghost) sfx.play('play');
+  addFx(dur, (t, k) => {
+    const q = ease(k), arc = Math.sin(k * Math.PI) * (ghost ? 18 : 8);
+    const dx = cx - sx, dy = cy - sy, len = Math.hypot(dx, dy) || 1;
+    const x = sx + dx * q - (dy / len) * arc, y = sy + dy * q + (dx / len) * arc;
+    // ghost cards flip face up mid-flight; table players' cards are already face up on the pile
+    const flipX = ghost ? Math.abs(Math.cos(k * Math.PI)) : 1, faceUp = !ghost || k > 0.5;
+    const spr = cardRaster(faceUp ? e.card : null, null, w) || cardRaster(null, null, w);
+    const sc = (ghost ? 1.25 - 0.45 * q : 1 - 0.3 * q);
+    drawSpriteXY(spr, x, y, s.angle * (1 - q) + k * (ghost ? 540 : 180), Math.max(0.08, flipX) * sc, sc, Math.min(1, k * 8));
+    if (!minimal() && Math.random() < 0.6) parts.push({ x, y, vx: 0, vy: 0, g: 0, life: 0.3, t: 0, c: faceUp ? col : PURPLE, s: 1 });
+  });
+  setTimeout(() => {
+    if (ghost) sfx.play('play');
+    ringKick = performance.now();
+    burst(cx, cy, 30, [col, '#fff'], 75, 0.6);
+    shockwave(cx, cy, col, L.R * 0.9, 0.55, 2);
+    if (ghost) { shockwave(cx, cy, PURPLE, L.R * 1.3, 0.8, 1, 0.08); burst(cx, cy, 16, [PURPLE, PURPLE_HI], 60, 0.7); }
+  }, dur * 1000);
+}
+
+function fxGhostLink(i, on) {
+  if (!L?.seats[i]) return;
+  const s = seat(i);
+  sfx.play(on ? 'start' : 'timeout');
+  seatText(i, on ? 'JOINED!' : 'OFFLINE', L.ts + 1, on ? PURPLE_HI : '#8888aa', 1.8, { cls: on ? 'pop' : 'shake' });
+  burst(s.x, s.y, on ? 40 : 18, on ? [PURPLE, PURPLE_HI, '#ffffff'] : ['#55557a', '#8888aa'], on ? 70 : 40, 1);
+  if (on) { shockwave(s.x, s.y, PURPLE, 30, 0.8, 2); seatFx[i] = { ...(seatFx[i] || {}), enter: performance.now() }; }
 }
 
 function seatText(i, str, scale, color, dur, { dist = 0, cls = 'stamp', outline = '#000', cycle = null } = {}) {
@@ -328,6 +434,10 @@ function fxSkip(i) {
   });
   seatText(i, 'SKIP!', L.ts + 1, '#ff4d5a', 1.6, { dist: L.plateH + 22 + 17 + 4 * (L.ts + 1), cls: 'pop' });
   burst(x, y, 40, ['#ff4d5a', '#ffffff', '#ff9aa2'], 80, 0.8);
+  const [cx, cy] = L.center, a = Math.atan2(y - cy, x - cx);
+  if (!minimal()) lightning(cx + Math.cos(a) * (L.R + 4), cy + Math.sin(a) * (L.R + 4), x - Math.cos(a) * 12, y - Math.sin(a) * 12, '#ff4d5a', 0.42);
+  shockwave(x, y, '#ff4d5a', 34, 0.6, 2); shockwave(x, y, '#ffffff', 22, 0.45, 1, 0.08);
+  flash('#ff4d5a', 0.12, 160); shake(1.4, 180);
 }
 
 function fxTimeout(i) {
@@ -340,7 +450,7 @@ function fxTimeout(i) {
 }
 
 function fxDraw(i, n, big) {
-  const s = seat(i), [cx, cy] = L.center, [tx, ty] = inward(s, L.plateH * 0.2);
+  const s = seat(i), [cx, cy] = L.center, [tx, ty] = ghostSeat(i) ? fanPos(i) : inward(s, L.plateH * 0.2);
   const step = n >= 4 ? 0.11 : 0.14, flight = 0.48, now = performance.now() / 1000;
   for (let k = 0; k < Math.min(n, 8); k++) {
     flyers.push({ t0: now + k * step, dur: flight, x0: cx, y0: cy, x1: tx + (k - n / 2) * 2, y1: ty, rot0: Math.random() * 90 - 45, rot1: s.angle, seat: i, last: k === Math.min(n, 8) - 1 });
@@ -359,6 +469,9 @@ function fxDraw(i, n, big) {
         starburst(x, y, r, 14, t * 2, ['#ffd23f', '#ff6a3d', '#ff4d5a'], a);
       });
       burst(x, y, 90, ['#ffd23f', '#ff6a3d', '#ff4d5a', '#ffffff', '#c47cff'], 130, 1.1, 1);
+      debris(x, y, 46, [...COLORS.map(c => GLOW[c]), '#ffffff'], 150);
+      shockwave(x, y, '#ffd23f', 60, 0.7, 3); shockwave(x, y, '#ff4d5a', 90, 0.9, 2, 0.1); shockwave(x, y, '#ffffff', 40, 0.5, 1, 0.05);
+      flash('#ffd23f', 0.22, 260);
       seatText(i, '+4', L.ts + 3, '#ffffff', 1.7, { dist: L.plateH + 16, cls: 'shake', outline: '#5a0080' });
       seatText(i, 'KA-BLAM!', L.ts, '#ffd23f', 1.4, { dist: L.plateH + 40 + 7 * (L.ts + 3) / 2, cls: 'pop' });
     } else {
@@ -366,6 +479,7 @@ function fxDraw(i, n, big) {
       shake(1.2, 200);
       seatFx[i] = { knock: performance.now(), soft: true, dim: 0 };
       addFx(0.7, (t, k) => ringBurst(x, y, 4 + 22 * ease(k), '#ffd23f', 1 - k));
+      shockwave(x, y, '#ffffff', 34, 0.6, 1, 0.08);
       burst(x, y, 40, ['#ffd23f', '#ffffff', '#ff9a3d'], 90, 0.8);
       seatText(i, '+2', L.ts + 2, '#ffd23f', 1.5, { dist: L.plateH + 16, cls: 'stamp' });
     }
@@ -390,6 +504,16 @@ function fxReverse(dir) {
   });
   [0, 180].forEach(rot => addFx(1.5, (t, k) => { const off = R + 26; drawSprite(text('REVERSE!', L.ts + 1, col), cx, cy + (rot ? -off : off), rot, easeOutBack(k / 0.25), popAlpha(k)); }));
   for (let j = 0; j < 12; j++) { const a = j / 12 * Math.PI * 2; burst(cx + Math.cos(a) * R, cy + Math.sin(a) * R, 3, [col, '#fff'], 50, 0.7); }
+  shockwave(cx, cy, col, R * 1.6, 0.8, 2);
+  if (!minimal()) addFx(1.3, (t, k) => {
+    const path = L.ring, head = path.total * ease(Math.max(0, (k - 0.35) / 0.65)) * to;
+    for (const start of [0, path.total / 2]) for (let j = 0; j < 16; j++) {
+      const p = pathAt(path, start + head - to * j * 2.5);
+      ctx.globalAlpha = (1 - j / 16) * popAlpha(k, 0.35, 0.2); ctx.fillStyle = j < 3 ? '#ffffff' : col;
+      ctx.fillRect(Math.round(p.x) - 1, Math.round(p.y) - 1, 3, 3);
+    }
+    ctx.globalAlpha = 1;
+  });
 }
 
 function fxWild(color) {
@@ -407,27 +531,39 @@ function fxWild(color) {
       ctx.globalAlpha = 1;
     });
   });
+  // a rainbow wave sweeps the whole table first…
+  RAINBOW = { t0: now, dur: 0.9, maxR: Math.hypot(L.cw, L.ch) * 0.7 };
+  if (!minimal()) addFx(0.95, (t, k) => { const r = 6 + RAINBOW_R(k); COLORS.forEach((c, j) => ringBurst(cx, cy, Math.max(1, r - j * 5), GLOW[c], 1 - k * 0.8, 2)); });
   // …then its colour washes out over the table and takes over the arrows
   colorHold = false;
   WAVE = { t0: now + 0.75, color: rgb(col), from: [...curColor], maxR: Math.hypot(L.cw, L.ch) * 0.7 };
   addFx(1.1, (t, k) => { const r = WAVE ? 6 + (WAVE.maxR) * ease(k) : 0; ringBurst(cx, cy, r, col, 1 - k * 0.9, 2); }, 0.75);
   setTimeout(() => {
     for (let j = 0; j < 24; j++) { const a = j / 24 * Math.PI * 2; burst(cx + Math.cos(a) * (R + 4), cy + Math.sin(a) * (R + 4), 3, [col, '#fff', ...COLORS.map(c => GLOW[c])], 90, 0.9); }
+    shockwave(cx, cy, col, R * 2, 0.9, 3); flash(col, 0.14, 300);
   }, 750);
   [0, 180].forEach(rot => addFx(1.4, (t, k) => { const off = R + 26; drawSprite(text(String(color).toUpperCase() + '!', L.ts + 1, col), cx, cy + (rot ? -off : off), rot, easeOutBack(k / 0.25), popAlpha(k)); }, 0.75));
 }
 
+const RAINBOW_R = (k) => (RAINBOW?.maxR || 200) * (1 - Math.pow(1 - Math.min(1, k), 2));
 function fxUno(i) {
   sfx.play('uno');
   const cyc = COLORS.map(c => GLOW[c]);
   seatText(i, 'UNO!', L.ts + 2, '#ff4d5a', 1.7, { cls: 'shake', cycle: cyc });
   const [x, y] = inward(seat(i), L.plateH + 16);
   burst(x, y, 50, [...cyc, '#fff'], 90, 0.9);
+  shockwave(x, y, '#ff4d5a', 40, 0.7, 2);
+  centerText('UNO!', L.ts + (L.minD > 300 ? 4 : 3), (t) => cyc[Math.floor(t * 10) % 4], 1.8, { wobble: 9 });
+  const [cx, cy] = L.center;
+  for (let j = 0; j < 4; j++) setTimeout(() => burst(cx + (Math.random() - 0.5) * L.R * 3, cy + (Math.random() - 0.5) * L.R * 3, 30, [...cyc, '#fff'], 60, 1.2, 1, 30), j * 140);
+  if (!minimal()) for (let n = 0; n < 3; n++) setTimeout(() => rocket(), 200 + n * 300);
+  confettiOn = Math.max(confettiOn, performance.now() + 1200);
 }
 
 function fxBanner(str, color, sound) {
   if (sound) sfx.play(sound);
   const [cx, cy] = L.center, off = L.R + 40;
+  COLORS.forEach((c, j) => shockwave(cx, cy, GLOW[c], L.minD * 0.5, 1.2, 2, j * 0.09));
   [0, 180].forEach(rot => addFx(1.6, (t, k) => drawSprite(text(str, L.ts + 1, color), cx, cy + (rot ? -off : off), rot, easeOutBack(k / 0.25), popAlpha(k))));
 }
 
@@ -444,6 +580,15 @@ function fxWin(i) {
   }));
   const s = seat(i), [sx, sy] = inward(s, L.plateH);
   burst(sx, sy, 60, [GOLD, '#fff'], 90, 1.2);
+  flash(GOLD, 0.25, 400); shake(2, 300);
+  shockwave(sx, sy, GOLD, 50, 0.9, 3); shockwave(cx, cy, '#ffffff', L.minD * 0.45, 1.3, 2, 0.15);
+  if (!minimal()) addFx(5.2, (t, k) => {   // rotating spotlight rays behind the winner
+    ctx.globalAlpha = 0.16 * popAlpha(k, 0.08, 0.2); ctx.fillStyle = GOLD;
+    const r = 26 + L.ts * 10;
+    for (let j = 0; j < 10; j++) { const a = t * 0.9 + j * Math.PI / 5; ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + Math.cos(a - 0.12) * r, s.y + Math.sin(a - 0.12) * r); ctx.lineTo(s.x + Math.cos(a + 0.12) * r, s.y + Math.sin(a + 0.12) * r); ctx.fill(); }
+    ctx.globalAlpha = 1;
+    if (Math.random() < 0.3) burst(s.x + (Math.random() - 0.5) * 40, s.y + (Math.random() - 0.5) * 20, 1, [GOLD, '#fff'], 12, 0.6);
+  });
   // pixel fireworks
   if (!minimal()) for (let n = 0; n < 9; n++) setTimeout(() => rocket(), 250 + n * 420);
   confettiOn = performance.now() + 4200;
@@ -530,6 +675,10 @@ function frame(nowMs) {
   }
   ctx.globalAlpha = 1;
 
+  // --- screen flash for big hits (the camera's pile stays dark: it is blacked out below)
+  const fk = (nowMs - flashT0) / flashDur;
+  if (fk >= 0 && fk < 1 && flashAmp > 0) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = flashAmp * (1 - fk) * (1 - fk); ctx.fillStyle = flashCol; ctx.fillRect(0, 0, L.cw, L.ch); ctx.globalAlpha = 1; }
+
   // --- pixel bloom (glow): blur a tiny copy and add it back
   if (!minimal()) bloom();
 
@@ -561,7 +710,7 @@ function bloom() {
 function drawArrowRing(now, dt) {
   const g = S.game, path = L.ring;
   // colour: smooth fade, or a wave washing out from the centre after a wild card
-  if (WAVE && now > WAVE.t0 + 1.15) { curColor = WAVE.color; WAVE = null; }
+  if (WAVE && now > WAVE.t0 + 1.15) { curColor = WAVE.color; WAVE = null; RAINBOW = null; }
   if (!WAVE && !colorHold) { const k = 1 - Math.exp(-dt * 5); curColor = curColor.map((v, i) => v + (targetColor[i] - v) * k); }
   // speed + direction (reverse: slow down, stop, flip, speed up the other way)
   let sign = arrowSign, speedK = 1, flash = 0;
@@ -583,7 +732,11 @@ function drawArrowRing(now, dt) {
   for (let i = 0; i < n; i++) {
     const d = i * step + arrowPhase, p = pathAt(path, d);
     let col = hexCur;
-    if (WAVE) { const r = (WAVE.maxR) * ease((now - WAVE.t0) / 1.1); col = Math.hypot(p.x - cx, p.y - cy) < r ? hexOf(WAVE.color) : hexOf(WAVE.from.map(v => Math.round(v / 8) * 8)); }
+    if (WAVE) {
+      const dist = Math.hypot(p.x - cx, p.y - cy), r = now >= WAVE.t0 ? (WAVE.maxR) * ease((now - WAVE.t0) / 1.1) : -1;
+      col = dist < r ? hexOf(WAVE.color) : hexOf(WAVE.from.map(v => Math.round(v / 8) * 8));
+      if (RAINBOW && dist >= r) { const rr = 6 + RAINBOW_R((now - RAINBOW.t0) / RAINBOW.dur); if (dist < rr) col = GLOW[COLORS[(Math.floor((rr - dist) / 7) + i) % 4]]; }
+    }
     if (awaitingColor) col = GLOW[COLORS[(Math.floor(i / 3) + Math.floor(now * 6)) % 4]];
     if (!playing) col = '#55557a';
     // a bright "comet" runs along the ring in the direction of play
@@ -611,14 +764,24 @@ function drawHub(now) {
   }
   // mini discard + status on two opposite sides so everyone can read one
   const msg = statusMessage();
-  const mini = g.discard && hubMode === 'ring' ? cardRaster(g.discard, chosen, 14) : null;
+  const ghostTop = g.discard_by != null && g.players[g.discard_by]?.ghost;
+  const miniW = ghostTop ? 22 : 14;
+  const mini = g.discard && hubMode === 'ring' ? (cardRaster(g.discard, chosen, miniW) || cardRaster(g.discard, chosen, 14)) : null;
   // minis sit at right angles to the purple arrow so they never collide with it
   const base = turnAng ?? Math.PI / 2;
   [base + Math.PI / 2, base - Math.PI / 2].forEach(a => {
     const deg = Math.round((a * 180 / Math.PI - 90) / 90) * 90;
-    if (mini) drawSprite(mini, cx + Math.cos(a) * (R + 15), cy + Math.sin(a) * (R + 15), deg, 1, 1);
+    const md = R + 4 + mini?.height / 2 || R + 15;
+    if (mini) {
+      const mx = cx + Math.cos(a) * md, my = cy + Math.sin(a) * md;
+      if (ghostTop) {   // a card a remote player played: it isn't on the real pile, so make it obvious
+        pixelRing(mx, my, mini.height / 2 + 3 + Math.sin(now * 4), 1, (q, f) => (Math.floor(f * 30 + now * 6) % 3 ? PURPLE : PURPLE_HI));
+        drawSprite(ghostSprite(), mx + Math.cos(a + Math.PI / 2) * (mini.width / 2 + 7), my + Math.sin(a + Math.PI / 2) * (mini.width / 2 + 7) + Math.sin(now * 3) * 1.5, deg, 1, 0.9);
+      }
+      drawSprite(mini, mx, my + (ghostTop ? Math.sin(now * 2) : 0), deg, 1, 1);
+    }
     if (msg) {   // message reads outward from the same two sides
-      const t = text(msg.text, L.ts, msg.color), d = R + (mini ? 30 : 12) + t.height / 2;
+      const t = text(msg.text, L.ts, msg.color), d = (mini ? md + mini.height / 2 + 4 : R + 12) + t.height / 2;
       drawSprite(t, cx + Math.cos(a) * d, cy + Math.sin(a) * d, deg, 1, 0.7 + 0.3 * Math.sin(now * 4));
     }
   });
@@ -643,6 +806,7 @@ function drawTurnArrow(now, dt) {
   let dA = tAng - turnAng; while (dA > Math.PI) dA -= 2 * Math.PI; while (dA < -Math.PI) dA += 2 * Math.PI;
   const k = 1 - Math.exp(-dt * 7);
   turnAng += dA * k; turnDist += (tipTarget - turnDist) * k;
+  if (Math.abs(dA) > 0.03 && !minimal()) { const tx = cx + Math.cos(turnAng) * (turnDist - 6), ty = cy + Math.sin(turnAng) * (turnDist - 6); burst(tx, ty, 2, [PURPLE, PURPLE_HI, '#ffffff'], 14, 0.45); }
   const bob = Math.sin(now * 6) * 1.5;
   const spr = turnArrowAt(turnAng * 180 / Math.PI, PURPLE), hi = turnArrowAt(turnAng * 180 / Math.PI, PURPLE_HI);
   const tipX = cx + Math.cos(turnAng) * (turnDist + bob), tipY = cy + Math.sin(turnAng) * (turnDist + bob);
@@ -690,13 +854,46 @@ function drawSeats(now) {
     }
     const unoBlink = p.cards === 1 ? Math.floor(now * 3) % 2 : 0;
     const spr = platesSprite(p.name, cards, { current, winner, dim, segs, uno: p.cards === 1, unoBlink, pulse: current ? Math.floor(now * 3) % 2 : 0 });
-    let x = s.x, y = s.y, rot = s.angle;
+    let x = s.x, y = s.y, rot = s.angle, sc = 1, alpha = dim ? 0.45 : 1;
+    if (sf.enter) {      // round start: plates pop in one after another
+      const k = (nowMs - sf.enter) / 450;
+      if (k < 0) alpha = 0; else if (k < 1) { sc = easeOutBack(k); alpha *= Math.min(1, k * 3); } else delete sf.enter;
+    }
+    if (sf.pop) {        // turn arrives: a quick bounce
+      const k = (nowMs - sf.pop) / 420;
+      if (k >= 0 && k < 1) sc *= 1 + 0.22 * Math.sin(k * Math.PI) * (1 - k * 0.5); else if (k >= 1) delete sf.pop;
+    }
     if (sf.knock) {  // "blasted" plates fly back and wobble
       const t = (nowMs - sf.knock) / 1000, amp = sf.soft ? 3 : 9;
       if (t < 1.2) { const e = Math.exp(-t * 4.5) * Math.cos(t * 18); x += s.nx * amp * e; y += s.ny * amp * e; rot += (sf.soft ? 4 : 16) * Math.exp(-t * 4) * Math.sin(t * 22); }
     }
-    drawSprite(spr.c, x, y, rot, 1, dim ? 0.45 : 1, spr.ax, spr.ay);
+    if (p.ghost) drawGhostSeat(i, s, cards, now, alpha);
+    drawSprite(spr.c, x, y, rot, sc, alpha, spr.ax, spr.ay);
+    plateW[i] = spr.c.width;
+    // idle sparkle on the active player's plate
+    if (current && !minimal() && Math.random() < 0.12) { const a = s.angle * Math.PI / 180, u = (Math.random() - 0.5) * spr.c.width; burst(x + Math.cos(a) * u, y + Math.sin(a) * u + (Math.random() - 0.5) * 6, 1, [PURPLE_HI, '#ffffff'], 10, 0.5); }
   });
+}
+const ghostSprite = () => cached('ghostspr', () => { const c = fromRows(GHOST_ICON, '#e2b8ff'), x = c.getContext('2d'); x.drawImage(fromRows(GHOST_EYES, '#2a1840'), 0, 0); return c; });
+// remote seat: floating ghost + their hand as face-down cards (never the faces)
+function drawGhostSeat(i, s, cards, now, alpha) {
+  const on = ghostOnline(i), a = s.angle * Math.PI / 180, cos = Math.cos(a), sin = Math.sin(a);
+  const w = plateW[i] || 40, A = alpha * (on ? 1 : 0.4);
+  // fan of card backs on the plate's right
+  const back = cardRaster(null, null, 10), n = Math.min(10, cards);
+  if (back && n) {
+    const [fx, fy] = fanPos(i);
+    for (let j = 0; j < n; j++) {
+      const u = (j - (n - 1) / 2) * 3, bob = Math.sin(now * 2 + j * 0.6) * 0.6;
+      drawSprite(back, fx + cos * u - sin * bob, fy + sin * u + cos * bob, s.angle + (j - (n - 1) / 2) * 5, 1, A);
+    }
+  }
+  // ghost on the left, bobbing; it flickers while disconnected
+  const flick = !on && Math.floor(now * 2) % 2;
+  const d = w / 2 + 9, gy = Math.sin(now * 2.4) * 1.5;
+  drawSprite(ghostSprite(), s.x - cos * d - sin * gy, s.y - sin * d + cos * gy, s.angle + Math.sin(now * 1.7) * 6, 1, alpha * (flick ? 0.25 : on ? 1 : 0.6));
+  if (!on) drawSprite(text('OFFLINE', Math.max(1, L.ts - 1), '#8888aa'), s.x + sin * (L.plateH / 2 + 6), s.y - cos * (L.plateH / 2 + 6), s.angle, 1, alpha * 0.8);
+  else if (!minimal() && Math.random() < 0.05) burst(s.x - cos * d, s.y - sin * d, 1, [PURPLE, PURPLE_HI], 8, 0.8);
 }
 function platesSprite(nm, cards, o) {
   const key = `${nm}|${cards}|${o.current}|${o.winner}|${o.dim}|${o.uno}|${o.unoBlink}|${o.pulse}|${o.segs ? o.segs.n + ':' + o.segs.lit + ':' + (o.segs.low && o.segs.blink) : ''}|${L.ts}`;
@@ -837,6 +1034,10 @@ if (DEMO) {
   const shape = params.get('shape') || 'rectangle', n = Math.max(2, Math.min(10, +params.get('players') || 4));
   const names = ['OZ', 'MAYA', 'LEO', 'SAM', 'ZOE', 'MAX', 'AVA', 'KAI', 'NOA', 'ELI'].slice(0, n);
   const game = new Game(names);
+  // ?ghost=3 makes seat 3 a remote ghost player (comma-separate for more)
+  const ghostSeats = (params.get('ghost') || '').split(',').map(v => +v - 1).filter(v => v >= 0 && v < n);
+  if (ghostSeats.length) game.setup(names, 7, false, names.map((_, i) => ghostSeats.includes(i)));
+  const ghosts = Object.fromEntries(ghostSeats.map(i => [i, true]));
   const settings = {
     table: { shape, unit: 'cm', width: +params.get('w') || 150, length: +params.get('l') || 90, diameter: 110, interface_mode: 'table', interface_width: 100, interface_height: 60,
       custom_points: [[0, 0], [.55, 0], [.55, .5], [1, .5], [1, 1], [0, 1]] },
@@ -856,7 +1057,7 @@ if (DEMO) {
     if (settings.timer.enabled && st.status === 'playing') { if (seq !== T.seq || !T.running) { T.seq = seq; T.total = settings.timer.seconds * 1000; T.deadline = Date.now() + T.total; T.running = true; } }
     else T.running = false;
     if (events) onMessage({ type: 'events', events, game: game.view() });
-    onMessage({ type: 'state', state: { game: game.view(), settings, calibration_mode: params.has('calib'), timer: timerView() } });
+    onMessage({ type: 'state', state: { game: game.view(), settings, calibration_mode: params.has('calib'), timer: timerView(), ghosts } });
   };
   const doIt = (fn) => { try { push(fn()); } catch (e) { console.warn(e.message); } };
   setInterval(() => { if (T.running && Date.now() >= T.deadline) doIt(() => game.timeout(T.seq)); }, 100);
@@ -866,6 +1067,7 @@ if (DEMO) {
     color: (c) => doIt(() => game.chooseColor(c)),
     timeout: () => doIt(() => game.timeout(game.state.turn_seq)),
     win: (i) => doIt(() => game.declareWinner(i)),
+    ghostLink: (i, on) => { ghosts[i] = on; onMessage({ type: 'ghost', seat: i, online: on }); },
     set: (o) => { Object.assign(settings.projection, o.projection || {}); Object.assign(settings.table, o.table || {}); Object.assign(settings.timer, o.timer || {}); push(); },
   };
   push();
@@ -879,6 +1081,13 @@ if (DEMO) {
       if (st.status === 'round_over') return doIt(() => game.newRound());
       if (st.status === 'awaiting_start_card') return doIt(() => game.play({ color: 'blue', value: '3' }));
       if (Math.random() < 0.2) return;            // let some timers run out
+      const me = st.players[st.current];
+      if (me?.ghost) {                             // the ghost plays from its virtual hand, like the remote page would
+        const k = me.hand.findIndex(c => game.isLegal(c));
+        if (k >= 0) return doIt(() => game.ghostPlay(st.current, k, COLORS[(Math.random() * 4) | 0]));
+        if (st.drew_seq === st.turn_seq) return doIt(() => game.ghostPass(st.current));
+        return doIt(() => game.ghostDraw(st.current));
+      }
       let c; for (let k = 0; k < 30; k++) { c = pool(); if (game.isLegal({ color: WILD_VALUES.includes(c.value) ? 'wild' : c.color, value: c.value })) break; }
       doIt(() => game.play(c));
     }, 3200);

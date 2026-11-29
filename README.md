@@ -4,6 +4,7 @@ Real UNO cards, digital table. A phone camera watches the discard pile, the phon
 
 - **`table.html`**: the projector display (iPad). Pixel-art canvas renderer, sound effects, and calibration.
 - **`phone.html`**: the camera, card reading, the **game engine**, the turn timer and all settings.
+- **`ghost.html`**: a remote ghost player's screen (private hand, draw, pass, UNO).
 - **`table.html?demo`**: runs a full game on its own using the real engine. Use it to test the projector without a phone.
 
 ## What's on the table
@@ -13,7 +14,7 @@ Real UNO cards, digital table. A phone camera watches the discard pile, the phon
 | Ring of small arrows around the edge | **Active colour** + **direction of play**. They flow slowly, slow down, stop and flip on a Reverse, and get recoloured by a wave from the centre on a Wild. They turn rainbow while someone picks a colour. |
 | Purple arrow | **Whose turn it is**. It glides to the next player whenever the engine changes the turn. |
 | Countdown badge next to the purple arrow, plus a bar under the player's name | Turn timer (default 5 s). It goes yellow, then orange, then red, and flashes in the last 2 seconds. Shows ⏸ while paused. |
-| Name plates | Name and card count. Gets a purple glow plus YOUR TURN for the current player, an UNO badge at 1 card, and gold + WINNER! for the winner. |
+| Name plates | Name and card count. They pop in one by one at the start of a round and bounce when the turn arrives. Gets a purple glow plus YOUR TURN for the current player, an UNO badge at 1 card, and gold + WINNER! for the winner. |
 | Centre | A ring in the active colour. The middle stays **dark** in "Keep clear" mode so projector light doesn't confuse the camera, and mini discard cards sit beside it. In "Show card" mode a pixel version of the discard card floats there. |
 
 Card effects play **at the affected player's seat**, using the player index the engine sends:
@@ -27,7 +28,34 @@ Card effects play **at the affected player's seat**, using the player index the 
 - **Time's up**: a flashing "TIME'S UP!" at that player, then they're skipped.
 - **Win**: the winner's name, round and win count, pixel fireworks and confetti.
 
-Big effects queue up so only one dominates at a time, and their sounds stay in step with them.
+- **Any card played**: the card flies from the player's seat into the pile and lands with a colour shockwave.
+- **Skip** also fires pixel lightning from the pile to the player. **+2 / +4** add shockwaves, and +4 adds pixel debris and a quick flash.
+- **Reverse** also sends two energy comets racing round the arrow ring in the new direction.
+- **Wild**: a rainbow wave sweeps the table first, then the chosen colour washes over it.
+- **UNO** also gets a huge colour-cycling UNO! in the centre (readable from both sides), confetti and fireworks.
+- **Win** adds rotating spotlight rays behind the winner, shockwaves and a flash.
+
+Big effects queue up so only one dominates at a time, and their sounds stay in step with them. Flashes never light the pile itself, so the camera isn't affected.
+
+## Ghost players (remote seats)
+
+Someone who isn't at the table (another state, another country) can join as a **ghost player** and play with their own private hand.
+
+1. **Phone → Players**: tick 👻 next to the seat the remote player should have, then **Start new game** (or **Apply without restarting** mid-game).
+2. The **👻 Ghost players** box shows a QR code, the room code and a **Send invite** button. The remote player opens `ghost.html` (or the link), types their name and joins. If there are several ghost seats they pick one.
+3. Their device shows the top card, every player's card count, whose turn it is, the timer and **their own cards**. They tap a card to play it (a Wild asks for the colour first), or **Draw**, then play the drawn card or **Pass**, and can call **UNO!**.
+
+How it fits together:
+
+- The **game engine on the host phone** is still the only source of truth. Ghost moves go to it and are checked against the same rules (and are undoable like any other move).
+- Ghost cards are **virtual**, dealt from a standard 108-card deck. Only the ghost's own device ever receives them; the projector and the other phone never get the faces.
+- The **projector** shows a floating ghost and a fan of face-down cards at their seat. Cards fly from the deck to the fan when they draw, and a card flies from the fan to the pile, flipping face up, when they play.
+- A card a ghost played isn't on the real pile, so it's shown **beside the pile, larger, with a purple ring and a ghost**. Table players play on top of it as normal; the camera then reads the next real card.
+- **Connection drops**: the ghost's page reconnects by itself and gets the same seat back (the seat is tied to that device). The projector shows OFFLINE at the seat meanwhile. If they switch device, the host taps **Free seat**.
+- **Ghost turns** get their own countdown (default 20 s, **Players → Seconds per ghost turn**). If a ghost is offline on their turn, the timer skips them so the table isn't stuck.
+- Remote play uses the PeerJS cloud server to connect and its TURN relay when a direct connection isn't possible (e.g. mobile data), so the remote player needs no setup.
+
+Try it without a phone: `table.html?demo&ghost=3` makes seat 3 a ghost in the demo game.
 
 ## Turn timer
 
@@ -69,6 +97,7 @@ Any computer with Chrome, Edge or Safari works as the table display. Open `table
 
 ```
 node tests/game.test.mjs
+node tests/ghost.test.mjs
 ```
 
 Covers the rules engine, including timeouts: skipping, stale timers, reverse direction, wild colour picks, and undo.
