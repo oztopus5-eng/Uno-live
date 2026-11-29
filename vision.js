@@ -294,7 +294,7 @@ export function createVision(cv) {
         const rw = rect.size.width, rh = rect.size.height;
         if (Math.min(rw, rh) < 16) continue;
         const frac = (rw * rh) / total;
-        if (frac < 0.008 || frac > 0.7) continue;
+        if (frac < 0.003 || frac > 0.7) continue;
         const aspect = Math.max(rw, rh) / Math.max(Math.min(rw, rh), 1e-3);
         if (aspect < 1.3 || aspect > 1.95) continue;
         const quad = rectQuad(rect);
@@ -342,7 +342,9 @@ export function createVision(cv) {
     for (let i = 0; i < cs.size(); i++) {
       const parent = hier.data32S[i * 4 + 3]; if (parent < 0) continue;
       const c = cs.get(i), a = cv.contourArea(c);
-      if (a < total * 0.0015) { c.delete(); continue; }
+      // small cards (a wide camera view): the corner-index holes are tiny, but they are what makes the face look
+      // rectangular – so only drop specks, not those holes (was total * 0.0015, which lost them below ~18% of the view)
+      if (a < Math.max(24, total * 0.0003)) { c.delete(); continue; }
       const hull = new cv.Mat(); cv.convexHull(c, hull, false, true); c.delete();
       const pts = Array.from(hull.data32S); hull.delete();
       if (!byParent.has(parent)) byParent.set(parent, []);
@@ -358,7 +360,7 @@ export function createVision(cv) {
         const ha = cv.contourArea(hull), rect = cv.minAreaRect(hull); pm.delete(); hull.delete();
         const rw = Math.min(rect.size.width, rect.size.height), rh = Math.max(rect.size.width, rect.size.height);
         if (rw < 14) continue;
-        const frac = rw * rh / total; if (frac < 0.006 || frac > 0.85) continue;
+        const frac = rw * rh / total; if (frac < 0.002 || frac > 0.85) continue;   // was 0.006: too strict for a wide view
         const aspect = rh / rw; if (aspect < 1.35 || aspect > 1.95) continue;
         const rectness = ha / (rw * rh), cover = area / (rw * rh);
         if (rectness < 0.88 || cover < 0.3) continue;

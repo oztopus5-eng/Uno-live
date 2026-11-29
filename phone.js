@@ -37,6 +37,8 @@ if (!settings.vision.v5) { Object.assign(settings.vision, { roi: null, draw_roi:
 // v2 scores readings differently (rules-assisted), so the old 75% default became too strict
 if (!settings.vision.v3) { if (settings.vision.stable_frames === 4) settings.vision.stable_frames = 3; settings.vision.v3 = true; saveSettings(); }
 if (!settings.vision.v2) { if (settings.vision.auto_threshold === 0.75) settings.vision.auto_threshold = 0.6; settings.vision.v2 = true; saveSettings(); }
+// v7: the card reader now finds small cards (wide view), so the ultra-wide lens is back on
+if (!settings.camera.v7) { settings.camera.wide = true; settings.camera.device = null; settings.camera.v6 = settings.camera.v7 = true; saveSettings(); }
 let game = Game.restore(LS.get('game', null));
 if (!LS.get('game', null)) game = new Game(['Player 1', 'Player 2', 'Player 3', 'Player 4']);
 let gameVersion = 0;
