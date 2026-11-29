@@ -388,7 +388,8 @@ export function createVision(cv) {
     markCommittedCurrent() { if (this.last?.found) this.committed = this.last; }
 
     // rgba: cv.Mat (RGBA) of the play area, already scaled to <= ~480 px on its long side
-    process(rgba, stableFrames = 4) {
+    // instant: a single frame at or above this confidence is played straight away (no waiting for stillness)
+    process(rgba, stableFrames = 4, instant = 0) {
       const t0 = performance.now();
       const rgb = new cv.Mat(); cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
       const work = normalizeLight(rgb); del(rgb);
@@ -447,6 +448,8 @@ export function createVision(cv) {
         const same = prev?.found && !prev.back && prev.card.color === res.card.color && prev.card.value === res.card.value && !moved(prev.quad, res.quad);
         this.consistent = same ? this.consistent + 1 : 1;
         if (this.stable >= stableFrames && this.consistent >= stableFrames && this.isNew(res)) { res.new_card = true; this.committed = res; }
+        // 100% sure on this frame: don't wait for the card to settle
+        else if (instant > 0 && res.confidence >= instant && this.isNew(res)) { res.new_card = true; res.instant = true; this.committed = res; }
       } else { this.lastSymbol = null; this.consistent = 0; }
       del(work);
       this.last = res;

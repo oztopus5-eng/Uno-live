@@ -18,7 +18,7 @@ const merge = (a, b) => { const o = structuredClone(a); for (const [k, v] of Obj
 
 // ======================================================================= persistent state
 const DEFAULTS = {
-  vision: { enabled: true, roi: null, draw_roi: null, draw_detect: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
+  vision: { enabled: true, roi: null, draw_roi: null, draw_detect: true, instant: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
   fair: { warn_illegal: 0.7, swap_window: 2.5 },
   voice: { enabled: false, lang: 'en-US' },
   table: { shape: 'rectangle', unit: 'cm', width: 150, length: 90, diameter: 110, interface_mode: 'table', interface_width: 100, interface_height: 60,
@@ -376,7 +376,7 @@ function analyse() {
   const ctx = work.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, work.width, work.height);
   const mat = cv.imread(work);
-  const res = detector.process(mat, settings.vision.stable_frames);
+  const res = detector.process(mat, settings.vision.stable_frames, settings.vision.instant ? 0.995 : 0);   // 0.995 = shows as 100%
   mat.delete();
   if (res.found) res.quad = res.quad.map(([x, y]) => [roi[0] + x * roi[2], roi[1] + y * roi[3]]);
   detection = res;
@@ -957,7 +957,7 @@ function renderSettings() {
   $('tEnabled').checked = !!settings.timer.enabled; $('tSeconds').value = settings.timer.seconds; $('tSecondsV').textContent = settings.timer.seconds + ' s';
   $('tSound').checked = !!settings.timer.sound; $('sEnabled').checked = !!settings.sound.enabled;
   $('sVolume').value = settings.sound.volume; $('sVolumeV').textContent = Math.round(settings.sound.volume * 100) + '%';
-  $('vDraw').checked = !!v.draw_detect; $('vDrawInfo').textContent = v.draw_roi ? 'Draw pile area set' : 'Set it with “▦ Draw pile” on the camera view';
+  $('vInstant').checked = v.instant !== false; $('vDraw').checked = !!v.draw_detect; $('vDrawInfo').textContent = v.draw_roi ? 'Draw pile area set' : 'Set it with “▦ Draw pile” on the camera view';
   $('selFacing').value = settings.camera.facing; $('selRes').value = String(settings.camera.res); $('chkTorch').checked = !!settings.camera.torch;
 }
 const setVision = (o) => { Object.assign(settings.vision, o); saveSettings(); renderSettings(); };
@@ -966,6 +966,7 @@ $('vAuto').onchange = (e) => setVision({ auto_apply: e.target.checked });
 $('vThresh').oninput = (e) => setVision({ auto_threshold: +e.target.value });
 $('vStable').oninput = (e) => setVision({ stable_frames: +e.target.value });
 $('vDraw').onchange = (e) => setVision({ draw_detect: e.target.checked });
+$('vInstant').onchange = (e) => setVision({ instant: e.target.checked });
 const setTimerS = (o) => { Object.assign(settings.timer, o); saveSettings(); renderSettings(); syncTimer(); };
 const setSound = (o) => { Object.assign(settings.sound, o); saveSettings(); renderSettings(); broadcast(); };
 $('tEnabled').onchange = (e) => setTimerS({ enabled: e.target.checked });
