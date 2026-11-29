@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="table.webmanifest">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<title>UNO LIVE · Table</title>
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="table.css">
+<style>
+  html, body { cursor: default; touch-action: none; }
+  #pair { position: fixed; inset: 0; z-index: 8; display: grid; place-items: center; background: radial-gradient(circle at 50% 30%, #1a1a2c, #000); color: #fff; text-align: center; padding: 24px; }
+  body.has-state #pair { display: none; }
+  #pair .brand { font-size: clamp(40px, 7vw, 72px); }
+  #pairQr { width: min(42vh, 60vw); margin: 18px auto; background: #fff; border-radius: 18px; padding: 10px; }
+  #pairQr svg { width: 100%; height: auto; display: block; }
+  #pair .code { font: 900 clamp(28px, 5vw, 48px) var(--display); letter-spacing: .25em; color: var(--yellow); }
+  #pair p { color: #aab; margin: 6px 0; font-size: 18px; }
+  #pairStatus { font-weight: 800; color: #fff !important; }
+  body.linked #pairStatus::before { content: "● "; color: var(--ok); }
+  #pair button { margin-top: 10px; font: 700 14px var(--font); background: #22223a; color: #ccd; border: 1px solid #333; border-radius: 10px; padding: 8px 14px; }
+  #linkBadge { position: fixed; right: 12px; bottom: 12px; z-index: 7; background: rgba(255,77,90,.9); color: #fff; font: 800 14px var(--font); padding: 8px 12px; border-radius: 10px; }
+  #fsPrompt { z-index: 9; }
+  #pair .setup-tips { font-size: 14px; color: #778; margin-top: 16px; }
+  body.demo #pair { display: none; }
+</style>
+</head>
+<body>
+<div id="screen">
+  <div id="stage">
+    <canvas id="px"></canvas>
+    <svg id="tableSvg"></svg>
+    <div id="calibGrid"></div>
+  </div>
+  <svg id="handles"></svg>
+</div>
+
+<div id="pair">
+  <div>
+    <div class="brand"><span class="u">U</span><span class="n">N</span><span class="o">O</span><span class="live">LIVE</span></div>
+    <p>Projector setup · scan with the phone that will be the camera</p>
+    <div id="pairQr"></div>
+    <p>or open <b id="pairUrl"></b> and enter</p>
+    <div class="code" id="pairCode">······</div>
+    <p id="pairStatus">Starting…</p>
+    <button id="btnNewCode">New code</button>
+    <p class="setup-tips">1 · Plug the iPad into the projector &nbsp; 2 · Scan the code &nbsp; 3 · Phone → Table tab: pick your table shape and line up the corners</p>
+  </div>
+</div>
+<div id="linkBadge" hidden></div>
+<div id="fsPrompt"><div><div class="brand"><span class="u">U</span><span class="n">N</span><span class="o">O</span><span class="live">LIVE</span></div>
+  <p>Table display for the projector</p><button id="btnFs">Tap to start</button>
+  <p class="hint">Plug the iPad into the projector first. Tip: Share → <b>Add to Home Screen</b> hides Safari's bars.</p></div></div>
+<div id="offline" hidden></div>
+
+<script src="peerjs.min.js"></script>
+<script type="module" src="table.js"></script>
+</body>
+</html>

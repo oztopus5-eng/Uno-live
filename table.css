@@ -1,0 +1,25 @@
+html, body { height: 100%; overflow: hidden; background: #000; cursor: none; }
+body.cursor, body.calib { cursor: default; }
+#screen { position: fixed; inset: 0; overflow: hidden; background: #000; }
+#stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+#tableSvg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+#calibGrid { position: absolute; inset: 0; display: none; }
+body.calib #calibGrid { display: block; }
+
+/* ----- pixel canvas: drawn small, scaled up with hard edges ----- */
+#px { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; image-rendering: -moz-crisp-edges; }
+body.calib #px { opacity: .9; }
+body.demo #linkBadge { display: none !important; }
+
+/* ----- calibration ----- */
+#handles { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+body.calib:not(.preview) #handles { display: block; }
+.h { fill: #ffcf2e; stroke: #000; stroke-width: 3; cursor: grab; }
+.calib-label { fill: #ffcf2e; font: 900 20px var(--font); }
+
+#fsPrompt { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; background: rgba(0,0,0,.82); color: #fff; z-index: 5; }
+#fsPrompt .brand { font-size: 64px; }
+#fsPrompt button { font: 800 22px var(--font); background: var(--red); border: 0; padding: 16px 30px; border-radius: 14px; margin: 10px 0; }
+#fsPrompt .hint { color: #aaa; }
+body.preview #fsPrompt, body.fs #fsPrompt, body.dismissed #fsPrompt { display: none; }
+#offline { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #888; font: 700 24px var(--font); z-index: 6; }
