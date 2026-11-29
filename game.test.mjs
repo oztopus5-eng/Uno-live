@@ -1,5 +1,5 @@
 // node tests/game.test.mjs – rules engine: legality, card-count certainty, UNO / winner gating, locked plays
-import { Game, IllegalPlay, GameError } from '../game.js';
+import { Game, IllegalPlay, GameError } from './game.js';
 import assert from 'node:assert/strict';
 
 const R = (v) => ({ color: 'red', value: String(v) }), B = (v) => ({ color: 'blue', value: String(v) }), G = (v) => ({ color: 'green', value: String(v) });
@@ -112,6 +112,26 @@ t('owed penalty cards expire when that player gets the turn', () => {
   g.play({ color: 'red', value: 'draw2' });          // 2 players: B draws 2, turn back to A
   assert.equal(g.state.current, 0); assert.equal(g.state.owed[1], 2);
   g.play(R(4)); assert.equal(g.state.owed[1], undefined);
+});
+
+t('one reach picks up ALL +2/+4 penalty cards; the next player own draw is still counted', () => {
+  const g = new Game(['A', 'B', 'C'], 7); g.play(R(5));
+  g.play({ color: 'red', value: 'draw2' });          // B +2 → 9, C's turn
+  const t0 = 1e6;
+  g.cameraDraw({ t: t0 });                            // B grabs both cards in one go
+  assert.equal(g.state.players[1].cards, 9); assert.equal(g.state.owed[1], undefined);
+  g.cameraDraw({ t: t0 + 4000 });                     // later: C draws
+  assert.equal(g.state.players[2].cards, 8, 'C drew one');
+  assert.equal(g.state.players[1].cards, 9, 'B unchanged');
+});
+
+t('a draw is credited to the player who reached, even if the turn moved on meanwhile', () => {
+  const g = new Game(['A', 'B', 'C'], 7); g.play(R(5));   // A's turn
+  const seq = g.state.turn_seq, who = g.state.current;
+  g.timeout(seq);                                       // turn moves to B while A's reach is being checked
+  g.cameraDraw({ who, seq });
+  assert.equal(g.state.players[0].cards, 8, 'A got the card');
+  assert.equal(g.state.players[1].cards, 7, 'B did not');
 });
 
 t('timeouts stay safe and starting rules hold', () => {

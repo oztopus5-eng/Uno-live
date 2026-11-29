@@ -18,7 +18,7 @@ const merge = (a, b) => { const o = structuredClone(a); for (const [k, v] of Obj
 
 // ======================================================================= persistent state
 const DEFAULTS = {
-  vision: { enabled: true, roi: null, draw_roi: null, draw_auto: true, draw_detect: true, instant: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
+  vision: { enabled: true, roi: null, draw_roi: null, draw_auto: true, draw_detect: true, auto_pass: true, auto_pass_s: 3, instant: true, auto_apply: true, auto_threshold: 0.6, stable_frames: 3 },
   fair: { warn_illegal: 0.7, swap_window: 2.5 },
   voice: { enabled: false, lang: 'en-US' },
   table: { shape: 'rectangle', unit: 'cm', width: 150, length: 90, diameter: 110, interface_mode: 'table', interface_width: 100, interface_height: 60,
@@ -28,7 +28,7 @@ const DEFAULTS = {
   timer: { enabled: true, seconds: 5, sound: true },
   ghost: { seconds: 20 },
   sound: { enabled: true, volume: 0.7 },
-  camera: { facing: 'environment', res: 1280 },
+  camera: { facing: 'environment', res: 1280, wide: true, shape: '4:3' },
 };
 const settings = merge(DEFAULTS, LS.get('settings', {}));
 const saveSettings = () => LS.set('settings', settings);
@@ -236,13 +236,23 @@ link.on('status', () => { hub.setCode(link.code); renderGhosts(); });
 const T = { seq: -1, deadline: 0, total: 0, remaining: 0, paused: false, running: false, graceUntil: 0, timer: null };
 function timerShouldRun() {
   const g = game.state;
-  return !!settings.timer.enabled && g.status === 'playing' && !calibrationMode;
+  return (!!settings.timer.enabled || autoPassActive()) && g.status === 'playing' && !calibrationMode;
 }
+// After the camera sees the current player take a card from the deck, they get a few seconds to play it.
+// If they don't, the engine passes for them (they drew, so the pass is fair and their count stays sure).
+let autoPass = null;   // { seq, ms, applied }
+// draw-pile watching state (declared up here because the timer checks it)
+const drawWatch = new DrawWatcher();
+let pendingDraw = null, drawStart = null;
+function autoPassActive() { return !!(autoPass && autoPass.seq === (game.state.turn_seq || 0) && game.state.status === 'playing'); }
 function timerHeld() {
   // a card is on its way: pending camera proposal, card picker open, or the camera sees movement / a settling card
   if (proposal && proposal.status === 'pending') return true;
   if (game.state.violation) return true;        // a warning is on the table: the game waits for it
   if (!$('picker')?.hidden) return true;
+  // a hand is in the deck, or a draw is being checked: never skip someone mid-draw (the card would land on
+  // the next player's count)
+  if (drawWatch.busy || pendingDraw) return true;
   return false;
 }
 function cardSettling() { return !!(detection && settings.vision.enabled && stream && (detection.moving || (detection.found && !detection.new_card && detection.stable > 0))); }
@@ -259,6 +269,9 @@ function syncTimer(send = true) {
     const ghostTurn = !!game.state.players[game.state.current]?.ghost;   // remote players get longer turns
     T.seq = seq; T.total = Math.round(Math.max(1, ghostTurn ? (+settings.ghost.seconds || 20) : (+settings.timer.seconds || 5)) * 1000);
     T.deadline = now + T.total; T.running = true; T.paused = false; T.graceUntil = 0;
+  }
+  if (run && autoPassActive() && !autoPass.applied) {   // they drew: restart the countdown as the pass countdown
+    autoPass.applied = true; T.total = autoPass.ms; T.deadline = now + T.total; T.running = true; T.paused = false; T.graceUntil = 0;
   }
   if (T.running) {
     const held = timerHeld();
@@ -282,6 +295,12 @@ function timerTick() {
   }
   const seq = T.seq;
   T.running = false;
+  // they took a card and didn't play it: that's a normal pass, not a time-out
+  if (game.drewThisTurn() && seq === (game.state.turn_seq || 0)) {
+    const who = game.state.current;
+    try { afterGame(game.pass()); toast(`${pname(who)} drew and couldn't go – passed`, 'ok'); } catch { syncTimer(); }
+    autoPass = null; return;
+  }
   try { afterGame(game.timeout(seq)); }
   catch { syncTimer(); }   // turn already changed – nothing to skip
 }
@@ -326,20 +345,62 @@ vc.start(loadOpenCV).then((mode) => {
 }).catch((e) => { $('cvStatus').textContent = e.message; toast(e.message, 'bad'); });
 const saveTemplates = () => { LS.set('templates', templates.serialize()); vc.syncTemplates(); renderTeach(); };
 
+// Wider view: (1) ask for the full 4:3 sensor instead of a 16:9 crop (16:9 cuts the top and bottom off),
+// (2) switch to the ultra-wide lens when the phone has one, (3) zoom all the way out (0.5× on iPhones).
+let camInfo = '';
+const WIDE_RX = /ultra[\s-]?wide|ultrawide|0[.,]5|grand[\s-]?angle|weitwinkel|gran angular/i;
+async function openStream(deviceId) {
+  const long = +settings.camera.res, short = Math.round(long * (settings.camera.shape === '16:9' ? 9 / 16 : 3 / 4));
+  const video = { width: { ideal: long }, height: { ideal: short }, aspectRatio: { ideal: long / short } };
+  if (deviceId) video.deviceId = { exact: deviceId }; else video.facingMode = { ideal: settings.camera.facing };
+  return navigator.mediaDevices.getUserMedia({ audio: false, video });
+}
+async function findWideLens(current) {
+  try {
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const back = cams.filter(d => !/front|user|facetime/i.test(d.label));
+    const wide = back.find(d => WIDE_RX.test(d.label));
+    return wide && wide.deviceId !== current ? wide : null;
+  } catch { return null; }
+}
+async function zoomOut(tr) {
+  try {
+    const z = tr.getCapabilities?.().zoom;
+    if (z && z.min != null && z.min < (tr.getSettings?.().zoom ?? 1)) { await tr.applyConstraints({ advanced: [{ zoom: z.min }] }); return z.min; }
+  } catch {}
+  return null;
+}
 async function startCamera() {
   if (!navigator.mediaDevices?.getUserMedia) { toast('This browser cannot use the camera (open the https:// page in Safari or Chrome).', 'bad'); return; }
   stopCamera();
-  const long = +settings.camera.res, short = Math.round(long * 9 / 16);
+  const wantWide = settings.camera.wide && settings.camera.facing === 'environment';
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: settings.camera.facing }, width: { ideal: long }, height: { ideal: short } } });
+    stream = null;
+    if (wantWide && settings.camera.device) { try { stream = await openStream(settings.camera.device); } catch { settings.camera.device = null; saveSettings(); } }
+    if (!stream) stream = await openStream(null);
+    if (wantWide) {
+      // device labels are only readable once the camera is allowed, so look for the ultra-wide lens now
+      const cur = stream.getVideoTracks()[0]?.getSettings?.().deviceId;
+      const w = await findWideLens(cur);
+      if (w) {
+        stream.getTracks().forEach(t => t.stop());
+        try { stream = await openStream(w.deviceId); settings.camera.device = w.deviceId; saveSettings(); }
+        catch { stream = await openStream(null); }
+      }
+    }
   } catch (e) {
     toast(e.name === 'NotAllowedError' ? 'Camera permission denied – allow it in the browser settings.' : `Camera error: ${e.message}`, 'bad'); return;
   }
+  const tr = stream.getVideoTracks()[0];
+  const z = wantWide ? await zoomOut(tr) : null;
+  const label = tr.label || '';
+  camInfo = WIDE_RX.test(label) ? 'ultra-wide' : z != null ? `zoom ${(+z).toFixed(1)}×` : '';
   video.srcObject = stream; await video.play().catch(() => {});
   $('camEmpty').hidden = true; $('camTools').hidden = false;
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
-  stream.getVideoTracks()[0].addEventListener('ended', () => { if (stream) setTimeout(startCamera, 500); });
+  tr.addEventListener('ended', () => { if (stream) setTimeout(startCamera, 500); });
   applyTorch();
+  if (wantWide && camInfo) toast(`📷 Wide view on (${camInfo})`, 'ok');
   loop();
 }
 function stopCamera() {
@@ -394,9 +455,11 @@ function visionArea() {
   }
   return { roi, sx: roi[0] * vw, sy: roi[1] * vh, sw: roi[2] * vw, sh: roi[3] * vh, exclude: ex };
 }
+// the wide view makes cards smaller in the frame, so the reader gets a bit more detail than before (was 480)
+const READ_PX = 640;
 async function analyse(blocking) {
   const t0 = performance.now(), A = visionArea();
-  const scale = Math.min(1, 480 / Math.max(A.sw, A.sh));
+  const scale = Math.min(1, READ_PX / Math.max(A.sw, A.sh));
   const W = Math.max(40, Math.round(A.sw * scale)), H = Math.max(40, Math.round(A.sh * scale));
   if (work.width !== W || work.height !== H) { work.width = W; work.height = H; }
   const ctx = work.getContext('2d', { willReadFrequently: true });
@@ -430,6 +493,7 @@ let backWarned = false;
 function autoDrawPile(res) {
   const v = settings.vision;
   if (!res.deck || !v.draw_auto || (v.draw_roi && !v.draw_roi_auto)) return;
+  if (drawWatch.busy || pendingDraw || dzMotion > 3) return;   // a hand is in the deck: the outline isn't trustworthy
   const xs = res.deck.map(p => p[0]), ys = res.deck.map(p => p[1]);
   const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys), pad = 0.35;
   const roi = [Math.max(0, Math.min(...xs) - w * pad), Math.max(0, Math.min(...ys) - h * pad), 0, 0];
@@ -442,7 +506,6 @@ function autoDrawPile(res) {
 }
 
 // ---- draw pile: a hand reaching into the deck area and leaving = a card drawn
-const drawWatch = new DrawWatcher();
 const dz = document.createElement('canvas'); dz.width = 48; dz.height = 48;
 let dzPrev = null, dzBase = null, dzMotion = 0, lastDraw = null, lastPlayT = 0;
 function watchDrawPile() {
@@ -465,22 +528,25 @@ function watchDrawPile() {
   if (st !== 'playing' && st !== 'awaiting_color') return;
   // "other" = movement on the DISCARD pile only (not the whole camera view, which includes the draw pile itself)
   const other = detection?.pile_motion ?? 0;
+  const wasBusy = drawWatch.busy;
   const out = drawWatch.frame({ motion: dzMotion, other, t: Date.now(), base });
+  // whose turn it was when the hand went INTO the deck – the card is theirs even if the turn moves on
+  if (!wasBusy && drawWatch.busy) { drawStart = { who: game.state.current, seq: game.state.turn_seq || 0 }; syncTimer(false); }
   if (out?.rebase) dzBase = Float32Array.from(g);
-  if (out?.kind === 'draw') pendingDraw = { ...out, end: Date.now(), turn: game.state.turn_seq, pileT: 0 };
+  if (out?.kind === 'draw') pendingDraw = { ...out, end: Date.now(), turn: game.state.turn_seq, pileT: 0, who: drawStart?.who ?? game.state.current, seq: drawStart?.seq ?? (game.state.turn_seq || 0) };
+  if (wasBusy && !drawWatch.busy) { drawStart = null; syncTimer(false); }
   settleDraw();
 }
 // A reach into the deck is only counted once it's clear the hand didn't just pass over the deck on its way to the
 // discard pile: if the hand goes on to the pile straight away (pile movement within 0.8 s), and a card is played,
 // that was a play, not a draw. Otherwise the draw counts ~0.8 s after the hand left the deck.
-let pendingDraw = null;
 function settleDraw() {
   const pd = pendingDraw; if (!pd) return;
   const now = Date.now(), pm = detection?.pile_motion ?? 0;
   if (!pd.pileT && pm > 5 && now - pd.end < 800) pd.pileT = now;           // the hand went on to the discard pile
   const played = lastPlayT && lastPlayT >= pd.t0 - 300;
   if (pd.pileT && played) {
-    pendingDraw = null;
+    pendingDraw = null; syncTimer(false);
     const v = { kind: 'draw', player: game.state.last_play?.player ?? null, reason: 'A hand passed over the deck on its way to the pile – not counted as a draw' };
     game.noteCheck(v); renderHistory();
     toast('📷 Hand passed over the deck to play – not counted as a draw (tap ＋1 Draw if they did draw)', 'warn');
@@ -491,12 +557,19 @@ function settleDraw() {
   pendingDraw = null;
   const sure = pd.sure && !pd.pileT, conf = pd.pileT ? Math.min(pd.conf, 0.45) : pd.conf;
   const before = game.state.players.map(p => p.cards);
-  if (act(() => game.cameraDraw({ sure, conf }))) {
+  // the auto-pass countdown must be set up BEFORE act() re-syncs the timer
+  const seqBefore = game.state.turn_seq || 0, curBefore = game.state.current;
+  if (act(() => game.cameraDraw({ sure, conf, who: pd.who, seq: pd.seq }))) {
     const who = game.state.players.findIndex((p, i) => p.cards !== before[i]);
     const nowSure = who < 0 || game.state.players[who]?.sure;
     lastDraw = { t: Date.now(), version: gameVersion };
-    toast(who >= 0 ? `📷 ${pname(who)} drew a card${nowSure ? '' : ' (not sure – check the count)'}` : '📷 Penalty card picked up', nowSure ? 'ok' : 'warn');
-  }
+    const ownDraw = who >= 0 && who === curBefore && (game.state.turn_seq || 0) === seqBefore && game.state.status === 'playing';
+    if (ownDraw && settings.vision.auto_pass && !game.state.players[who]?.ghost) {
+      autoPass = { seq: seqBefore, ms: Math.round(Math.max(1, +settings.vision.auto_pass_s || 3) * 1000), applied: false };
+      syncTimer();
+    }
+    toast(who >= 0 ? `📷 ${pname(who)} drew a card${nowSure ? '' : ' (not sure – check the count)'}${ownDraw && autoPass ? ` – play it or it passes in ${autoPass.ms / 1000}s` : ''}` : '📷 Penalty cards picked up', nowSure ? 'ok' : 'warn');
+  } else syncTimer(false);
 }
 
 // ---- new card → auto-play, warn or ask
@@ -756,7 +829,7 @@ function renderOverlay() {
     ctx.setLineDash([6, 4]); ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 2; poly(d.quad); ctx.setLineDash([]);
     tag(d.quad, `DISCARD PILE · ${cardName(d.card)} · covered`, '#ffb020');
   }
-  $('camStats').textContent = stream ? `${video.videoWidth}×${video.videoHeight} · vision ${(frameTimes.length / 2).toFixed(1)} fps · ${perf.read.toFixed(0)} ms read · ${perf.lag.toFixed(0)} ms lag${vc?.mode === 'page' ? ' · (no worker)' : ''}${d?.moving ? ' · movement…' : ''}` : '';
+  $('camStats').textContent = stream ? `${video.videoWidth}×${video.videoHeight}${camInfo ? ` (${camInfo})` : ''} · vision ${(frameTimes.length / 2).toFixed(1)} fps · ${perf.read.toFixed(0)} ms read · ${perf.lag.toFixed(0)} ms lag${vc?.mode === 'page' ? ' · (no worker)' : ''}${d?.moving ? ' · movement…' : ''}` : '';
 }
 new ResizeObserver(renderOverlay).observe(overlay);
 
@@ -1111,8 +1184,9 @@ function renderSettings() {
   $('tEnabled').checked = !!settings.timer.enabled; $('tSeconds').value = settings.timer.seconds; $('tSecondsV').textContent = settings.timer.seconds + ' s';
   $('tSound').checked = !!settings.timer.sound; $('sEnabled').checked = !!settings.sound.enabled;
   $('sVolume').value = settings.sound.volume; $('sVolumeV').textContent = Math.round(settings.sound.volume * 100) + '%';
-  $('vInstant').checked = v.instant !== false; $('vDraw').checked = !!v.draw_detect; $('vDrawInfo').textContent = v.draw_roi ? 'Draw pile area set' : 'Set it with “▦ Draw pile” on the camera view';
+  $('vInstant').checked = v.instant !== false; $('vDraw').checked = !!v.draw_detect; $('vAutoPass').checked = v.auto_pass !== false; $('vAutoPassS').value = v.auto_pass_s ?? 3; $('vDrawInfo').textContent = v.draw_roi ? 'Draw pile area set' : 'Set it with “▦ Draw pile” on the camera view';
   $('selFacing').value = settings.camera.facing; $('selRes').value = String(settings.camera.res); $('chkTorch').checked = !!settings.camera.torch;
+  $('chkWide').checked = !!settings.camera.wide; $('selShape').value = settings.camera.shape || '4:3';
 }
 const setVision = (o) => { Object.assign(settings.vision, o); saveSettings(); renderSettings(); };
 $('vEnabled').onchange = (e) => setVision({ enabled: e.target.checked });
@@ -1120,6 +1194,8 @@ $('vAuto').onchange = (e) => setVision({ auto_apply: e.target.checked });
 $('vThresh').oninput = (e) => setVision({ auto_threshold: +e.target.value });
 $('vStable').oninput = (e) => setVision({ stable_frames: +e.target.value });
 $('vDraw').onchange = (e) => setVision({ draw_detect: e.target.checked });
+$('vAutoPass').onchange = (e) => setVision({ auto_pass: e.target.checked });
+$('vAutoPassS').onchange = (e) => setVision({ auto_pass_s: Math.max(1, Math.min(15, +e.target.value || 3)) });
 $('vInstant').onchange = (e) => setVision({ instant: e.target.checked });
 const setTimerS = (o) => { Object.assign(settings.timer, o); saveSettings(); renderSettings(); syncTimer(); };
 const setSound = (o) => { Object.assign(settings.sound, o); saveSettings(); renderSettings(); broadcast(); };
@@ -1132,6 +1208,8 @@ $('btnSoundTest').onclick = () => { if (!link.send({ type: 'sound_test' })) toas
 $('selFacing').onchange = (e) => { settings.camera.facing = e.target.value; saveSettings(); if (stream) startCamera(); };
 $('selRes').onchange = (e) => { settings.camera.res = +e.target.value; saveSettings(); if (stream) startCamera(); };
 $('chkTorch').onchange = (e) => { settings.camera.torch = e.target.checked; saveSettings(); applyTorch(); };
+$('chkWide').onchange = (e) => { settings.camera.wide = e.target.checked; settings.camera.device = null; saveSettings(); if (stream) startCamera(); };
+$('selShape').onchange = (e) => { settings.camera.shape = e.target.value; saveSettings(); if (stream) startCamera(); };
 $('btnResetAll').onclick = () => { if (confirm('Erase settings, game, learned symbols and pairing on this phone?')) { Object.keys(localStorage).filter(k => k.startsWith('unolive.')).forEach(k => localStorage.removeItem(k)); location.reload(); } };
 
 // ======================================================================= fair play: warnings, checks, history
@@ -1324,4 +1402,4 @@ window.__unoBooted = true;   // tells the boot guard in phone.html that every bu
 export { game, settings, handleReading, onNewCard };   // handy for debugging and the browser tests
 
 // test hook (only with ?debug in the address): lets the automated gameplay tests read the game state
-if (/[?&]debug\b/.test(location.search)) window.__uno = { get game() { return game; }, vc, perf, drawWatch, get detection() { return detection; }, get checks() { return checks; }, get proposal() { return proposal; }, suspicion, voice, settings, renderChecks };
+if (/[?&]debug\b/.test(location.search)) window.__uno = { get game() { return game; }, fakeDraw: (o = {}) => { pendingDraw = { kind: 'draw', t0: Date.now() - 1000, end: Date.now() - 900, pileT: 0, sure: true, conf: 1, who: game.state.current, seq: game.state.turn_seq || 0, ...o }; settleDraw(); }, get T() { return T; }, vc, perf, drawWatch, get detection() { return detection; }, get checks() { return checks; }, get proposal() { return proposal; }, suspicion, voice, settings, renderChecks };

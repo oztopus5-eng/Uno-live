@@ -11,7 +11,7 @@
 // Every state change is still undoable and everything can be overridden by hand – but never silently.
 import { COLORS, ALL_VALUES, WILD_VALUES, LABELS } from './cards.js';
 
-const MAX_HISTORY = 200, MAX_AUDIT = 600;
+const MAX_HISTORY = 200, MAX_AUDIT = 600, PICKUP_MS = 2500;
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
 export class GameError extends Error {}
@@ -79,6 +79,7 @@ export class Game {
     if (kind === 'turn') {
       this.state.turn_seq = (this.state.turn_seq || 0) + 1;
       if (this.state.owed?.[data.player]) delete this.state.owed[data.player];   // penalty cards are picked up by now
+      if (this.state.pickup?.player === data.player) this.state.pickup = null;
     }
     const e = { kind, t: Date.now(), ...data }; if (kind === 'turn') e.seq = this.state.turn_seq; this.state.last_event = e; return e;
   }
@@ -153,7 +154,7 @@ export class Game {
     s.players.forEach((p, i) => { if (p.ghost) p.hand = []; this.setCards(i, s.starting_cards); this.markSure(i); });
     Object.assign(s, { current: s.start_player, direction: 1, active_color: null, discard: null, discard_history: [],
       status: 'awaiting_start_card', pending_color: null, winner: null, turns: 0, message: 'Flip the first card onto the discard pile',
-      violation: null, win_check: null, owed: {} });
+      violation: null, win_check: null, owed: {}, pickup: null });
     this.log('new_round', { round: s.round });
     return [this.ev('new_round', { round: s.round })];
   }
@@ -277,11 +278,20 @@ export class Game {
     const i = who == null ? this.state.current : +who;
     this.p(i); n = Math.max(1, +n || 1);
     const s = this.state; s.owed ||= {};
-    // picking up cards that a +2/+4 already counted: no change to the count
+    // picking up cards that a +2/+4 already counted: no change to the count.
+    // People usually grab all the penalty cards in ONE reach, so the first reach clears everything owed;
+    // further quick reaches by the same player (within a short window) are still penalty pick-ups.
+    const now = opts.t ?? Date.now();
     if (src === 'camera' && s.owed[i] > 0) {
-      const used = Math.min(n, s.owed[i]); s.owed[i] -= used; if (!s.owed[i]) delete s.owed[i];
+      const used = s.owed[i]; delete s.owed[i];
+      s.pickup = { player: i, until: now + PICKUP_MS, left: used - 1 };
       this.log('draw_seen', { player: i, n: used, source: src, note: 'penalty cards picked up (already counted)' });
-      n -= used; if (!n) return [{ kind: 'draw_seen', t: Date.now(), player: i, n: used }];
+      return [{ kind: 'draw_seen', t: now, player: i, n: used }];
+    }
+    if (src === 'camera' && s.pickup && s.pickup.left > 0 && now < s.pickup.until) {
+      const pi = s.pickup.player; s.pickup.left--; s.pickup.until = now + PICKUP_MS;
+      this.log('draw_seen', { player: pi, n: 1, source: src, note: 'another reach for the penalty cards (already counted)' });
+      return [{ kind: 'draw_seen', t: now, player: pi, n: 1 }];
     }
     this.snap();
     this.setCards(i, this.p(i).cards + n);
@@ -293,14 +303,19 @@ export class Game {
 
   // the camera saw a hand take a card from the draw pile. Penalty cards still to be picked up (+2/+4) are
   // matched first – they were counted when the card was played – otherwise it's the current player's draw.
-  cameraDraw({ sure = true, conf } = {}) {
+  // who / seq: the player whose turn it was when the hand went INTO the deck (the turn may have moved on while
+  // the reach was being checked – the card still belongs to the player who reached).
+  cameraDraw({ sure = true, conf, who = null, seq = null, t = null } = {}) {
     if (this.state.status === 'round_over' || this.state.status === 'awaiting_start_card') return [];
-    const owed = Object.entries(this.state.owed || {}).filter(([, k]) => k > 0).map(([i]) => +i);
-    const who = owed.length ? owed[0] : this.state.current;
+    const s = this.state;
+    const owed = Object.entries(s.owed || {}).filter(([, k]) => k > 0).map(([i]) => +i);
+    const sameTurn = seq == null || seq === (s.turn_seq || 0);
+    const reacher = who != null && who >= 0 && who < this.n ? +who : s.current;
+    const p = owed.length ? owed[0] : reacher;
     // a second reach into the deck on the same turn (no penalty to pick up) is allowed by some house rules,
     // but it's also what tidying the deck looks like: count it, but don't trust the count
-    const again = !owed.length && this.drewThisTurn();
-    return this.draw(1, who, { source: 'camera', sure: sure && owed.length <= 1 && !again, conf,
+    const again = !owed.length && p === s.current && sameTurn && this.drewThisTurn();
+    return this.draw(1, p, { source: 'camera', sure: sure && owed.length <= 1 && !again, conf, t: t ?? undefined,
       why: again ? 'a second draw on the same turn – check it' : 'a draw the camera was not sure about' });
   }
 

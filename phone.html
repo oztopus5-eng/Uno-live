@@ -280,6 +280,7 @@
       <label class="check"><input type="checkbox" id="vInstant"> Play instantly when the camera is 100% sure (skip the still-frames wait)</label>
       <label class="check"><input type="checkbox" id="vDraw"> Watch the draw pile (count cards people take)</label>
       <p class="muted small" id="vDrawInfo"></p>
+      <label class="check"><input type="checkbox" id="vAutoPass"> Draw then can't go → pass automatically after <input type="number" id="vAutoPassS" min="1" max="15" step="1" style="width:4em"> s</label>
       <p class="muted small">Card backs are recognised and never read as a card. If yours keep being misread, put one face down on the pile and tap <b>BACK</b> in the Teach tab.</p>
     </div>
     <div class="card-lite">
@@ -288,6 +289,10 @@
         <label>Camera <select id="selFacing"><option value="environment">Rear</option><option value="user">Front</option></select></label>
         <label>Resolution <select id="selRes"><option value="640">640</option><option value="1280">1280</option><option value="1920">1920</option></select></label>
       </div>
+      <div class="row">
+        <label>Picture shape <select id="selShape"><option value="4:3">4:3 (taller – sees more)</option><option value="16:9">16:9</option></select></label>
+      </div>
+      <label class="check"><input type="checkbox" id="chkWide"> Widest view (ultra-wide lens / zoom all the way out, if the phone has it)</label>
       <label class="check"><input type="checkbox" id="chkTorch"> Flashlight (if supported)</label>
     </div>
     <div class="card-lite explain">
