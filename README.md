@@ -37,6 +37,18 @@ Card effects play **at the affected player's seat**, using the player index the 
 
 Big effects queue up so only one dominates at a time, and their sounds stay in step with them. Flashes never light the pile itself, so the camera isn't affected.
 
+## Fair play (camera checks)
+
+The engine never takes the camera's word for anything it isn't sure of:
+
+- **Illegal plays** are refused. A clear reading of a card that doesn't match (wrong colour/number, a card before the wild colour is picked) shows **ILLEGAL PLAY!** at that player's seat, with what was needed, and pauses the game. The warning stays until the card is taken off (the camera sees the old top card again), the player swaps it for a legal card, or the host taps **Card taken back / Misread / Allow anyway** on the phone. "Allow anyway" is logged as a rules override.
+- **Locked plays**: once a play is accepted it can't silently change. If a player lifts their card back up after the next turn has started, the projector shows **PUT IT BACK!**; if they put a different card down, **SWITCHED CARD!**. The host can wait for the original, keep the original, or allow the change (logged). Very fast swaps (a new card within 2.5 s that only fits the card underneath) are caught too.
+- **Card backs** (black card, red oval, no green/blue) are recognised and never read as a card. Cards cut off by the edge of the camera view are ignored. If your backs still get misread, put one face down on the pile and tap **BACK** in the Teach tab.
+- **Draw pile**: tap **▦ Draw pile** on the camera view and drag a box around the face-down deck (keep it apart from the discard pile). A hand reaching in and out = one card for the current player. Pick-ups after a +2/+4 aren't counted twice. If the hand also moved over the discard pile, the draw is marked unsure.
+- **Card counts you can trust**: a count turns into **7?** when the engine had to guess (someone passed with no recorded draw, an unsure draw). Tap it to type the real number. **UNO!** is only announced at exactly 1 card with a sure count, otherwise the phone asks "Is X down to 1 card?". A winner is only crowned at 0 with a sure count, otherwise the table shows **LAST CARD? CHECKING…** and the phone asks you to confirm.
+- **Voice colours**: Setup → 🎤 Voice colour. After a Wild or Wild +4 the phone listens for "red / yellow / green / blue". One clear colour is applied (with the usual colour wave). Two colours or nothing clear → **SAY IT AGAIN!** on the table. Tapping a colour always works too. iPhone needs Siri & Dictation turned on (Safari); Android uses Chrome.
+- **Event history** (Play tab → Full history): every locked play, warning, correction, override, undo and count check, with times. Undo can't erase it.
+
 ## Ghost players (remote seats)
 
 Someone who isn't at the table (another state, another country) can join as a **ghost player** and play with their own private hand.
@@ -98,6 +110,8 @@ Any computer with Chrome, Edge or Safari works as the table display. Open `table
 ```
 node tests/game.test.mjs
 node tests/ghost.test.mjs
+node tests/watch.test.mjs
+node tests/voice.test.mjs
 ```
 
-Covers the rules engine, including timeouts: skipping, stale timers, reverse direction, wild colour picks, and undo.
+Covers the rules engine (illegal plays, locked plays and amendments, UNO / winner confirmation, draw counting, timeouts, undo), card switching and take-back detection, the draw-pile watcher, and voice colour parsing.

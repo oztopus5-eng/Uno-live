@@ -143,6 +143,8 @@ function render() {
   const t = $('turnText'), sub = $('subText');
   if (G.status === 'awaiting_start_card') { t.textContent = 'Waiting for the first card'; sub.textContent = 'Someone at the table flips it'; }
   else if (G.status === 'awaiting_color') { const pc = G.pending_color?.player; t.textContent = pc === mySeat ? 'Pick a colour!' : `${pname(pc)} is picking a colour`; sub.textContent = ''; if (pc === mySeat) openColor(null); }
+  else if (G.status === 'confirm_win') { t.textContent = `Checking if ${pname(G.win_check?.player)} won…`; sub.textContent = 'The host is counting their cards'; }
+  else if (G.violation) { t.textContent = `⚠ ${pname(G.violation.player)}: check the table`; sub.textContent = G.violation.reason || ''; }
   else if (G.status === 'round_over') { t.textContent = G.winner === mySeat ? 'YOU WIN! 🏆' : `${pname(G.winner)} won the round`; sub.textContent = 'Waiting for the next round…'; }
   else if (mine) { t.textContent = 'YOUR TURN!'; sub.textContent = drew ? 'Play a card or pass' : 'Tap a glowing card, or draw'; }
   else { t.textContent = `${pname(G.current)}'s turn`; sub.textContent = G.next === mySeat ? "You're next" : `Next: ${pname(G.next)}`; }

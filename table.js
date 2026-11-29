@@ -358,6 +358,8 @@ function onEvent(e) {
     case 'reverse': pendingReverse++; major(1.1, () => { pendingReverse = Math.max(0, pendingReverse - 1); fxReverse(e.direction); }); break;
     case 'color': colorHold = true; major(1.4, () => fxWild(e.color)); break;
     case 'uno': major(1.0, () => fxUno(e.player)); break;
+    case 'violation': fxViolation(e.violation); break;
+    case 'violation_clear': if (e.player != null && L.seats[e.player]) { sfx.play('ok'); seatText(e.player, 'OK!', L.ts + 1, '#38d27a', 1.0, { cls: 'pop' }); } break;
     case 'win': major(4.5, () => fxWin(e.player)); break;
     case 'start': case 'new_round': major(1.0, () => fxBanner(e.kind === 'start' ? "LET'S PLAY!" : `ROUND ${e.round ?? ''}`, '#ffffff', 'start')); break;
     case 'turn': {
@@ -438,6 +440,34 @@ function fxSkip(i) {
   if (!minimal()) lightning(cx + Math.cos(a) * (L.R + 4), cy + Math.sin(a) * (L.R + 4), x - Math.cos(a) * 12, y - Math.sin(a) * 12, '#ff4d5a', 0.42);
   shockwave(x, y, '#ff4d5a', 34, 0.6, 2); shockwave(x, y, '#ffffff', 22, 0.45, 1, 0.08);
   flash('#ff4d5a', 0.12, 160); shake(1.4, 180);
+}
+
+// ---------------------------------------------------------------- fair-play warnings (stay until resolved)
+const CNAME = (c) => !c ? '' : c.value === 'wild' ? 'WILD' : c.value === 'wild4' ? 'WILD +4' : `${c.color} ${({ skip: 'SKIP', reverse: 'REVERSE', draw2: '+2' })[c.value] || c.value}`.toUpperCase();
+function warningText(v) {
+  const g = S.game, top = g.discard;
+  if (v.kind === 'illegal') {
+    const col = (g.active_color || '').toUpperCase(), val = top && !WILD_VALUES.includes(top.value) ? (({ skip: 'SKIP', reverse: 'REVERSE', draw2: '+2' })[top.value] || top.value) : null;
+    return ['ILLEGAL PLAY!', `${CNAME(v.card)} - NEEDS ${col}${val ? ' OR ' + val : ''}`];
+  }
+  if (v.kind === 'switch') return ['SWITCHED CARD!', `PUT BACK THE ${CNAME(v.original)}`];
+  if (v.kind === 'takeback') return ['PUT IT BACK!', `THE ${CNAME(v.original)} WAS PLAYED`];
+  return ['CHECK THE PILE!', ''];
+}
+function drawSeatWarning(i, v, now) {
+  const s = seat(i), [big, small] = warningText(v), blink = Math.floor(now * 4) % 2;
+  const [x, y] = inward(s, L.plateH + 12 + 7 * (L.ts + 1) / 2);
+  drawSprite(text(big, L.ts + 1, blink ? '#ff4d5a' : '#ffffff'), x, y, s.angle, 1 + 0.04 * Math.sin(now * 10), 1);
+  if (small) { const [x2, y2] = inward(s, L.plateH + 24 + 7 * (L.ts + 1)); drawSprite(text(small, Math.max(1, L.ts - 1), '#ffd23f'), x2, y2, s.angle, 1, 0.95); }
+  // pulsing red frame around the player's plate
+  pixelRing(s.x, s.y, (plateW[i] || 40) / 2 + 6 + 2 * Math.sin(now * 6), 2, () => (blink ? '#ff4d5a' : '#7a1020'));
+}
+function fxViolation(v) {
+  if (!v || v.player == null || !L.seats[v.player]) return;
+  sfx.play('warn'); shake(1.6, 260);
+  const s = seat(v.player), [x, y] = inward(s, L.plateH + 14);
+  burst(x, y, 30, ['#ff4d5a', '#ffd23f', '#ffffff'], 70, 0.8);
+  shockwave(s.x, s.y, '#ff4d5a', 36, 0.7, 2);
 }
 
 function fxTimeout(i) {
@@ -788,6 +818,12 @@ function drawHub(now) {
 }
 function statusMessage() {
   const g = S.game, p = g.players;
+  if (g.status === 'confirm_win') return { text: `${p[g.win_check?.player]?.name}: LAST CARD? CHECKING...`, color: '#ffd23f' };
+  if (g.status === 'awaiting_color' && S.voice) {
+    const who = p[g.pending_color?.player ?? g.current]?.name;
+    if (S.voice.state === 'repeat') return { text: `${who}: SAY IT AGAIN!`, color: '#ffb020' };
+    if (S.voice.state === 'listening') return { text: `${who}: SAY A COLOUR!`, color: '#3fd0ff' };
+  }
   if (g.status === 'awaiting_start_card') return { text: g.message?.startsWith('Wild Draw Four') ? 'FLIP ANOTHER CARD!' : 'FLIP THE FIRST CARD', color: '#ffffff' };
   if (g.status === 'awaiting_color') return { text: `${p[g.pending_color?.player ?? g.current]?.name}: PICK A COLOUR`, color: '#ffffff' };
   return null;
@@ -852,8 +888,9 @@ function drawSeats(now) {
       const nSeg = Math.min(10, Math.max(3, Math.round(total / 1000)));
       segs = { n: nSeg, lit: Math.ceil((left / total) * nSeg), low: !TM.paused && left <= 2000, blink: Math.floor(now * 8) % 2 };
     }
-    const unoBlink = p.cards === 1 ? Math.floor(now * 3) % 2 : 0;
-    const spr = platesSprite(p.name, cards, { current, winner, dim, segs, uno: p.cards === 1, unoBlink, pulse: current ? Math.floor(now * 3) % 2 : 0 });
+    const sure = p.ghost || p.sure !== false, uno = p.cards === 1 && sure;   // never show UNO on a guessed count
+    const unoBlink = uno ? Math.floor(now * 3) % 2 : 0;
+    const spr = platesSprite(p.name, sure || h ? cards : `${cards}?`, { current, winner, dim, segs, uno, unoBlink, pulse: current ? Math.floor(now * 3) % 2 : 0 });
     let x = s.x, y = s.y, rot = s.angle, sc = 1, alpha = dim ? 0.45 : 1;
     if (sf.enter) {      // round start: plates pop in one after another
       const k = (nowMs - sf.enter) / 450;
@@ -871,6 +908,7 @@ function drawSeats(now) {
     drawSprite(spr.c, x, y, rot, sc, alpha, spr.ax, spr.ay);
     plateW[i] = spr.c.width;
     // idle sparkle on the active player's plate
+    if (g.violation?.player === i) drawSeatWarning(i, g.violation, now);
     if (current && !minimal() && Math.random() < 0.12) { const a = s.angle * Math.PI / 180, u = (Math.random() - 0.5) * spr.c.width; burst(x + Math.cos(a) * u, y + Math.sin(a) * u + (Math.random() - 0.5) * 6, 1, [PURPLE_HI, '#ffffff'], 10, 0.5); }
   });
 }

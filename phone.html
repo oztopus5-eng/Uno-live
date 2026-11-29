@@ -17,7 +17,7 @@
 // Boot guard (plain script, runs even if phone.js fails). On iPad/iPhone there is no console, so if the app
 // can't start – a missing/half-uploaded file, an old cached copy, a JS error – show it on screen with a fix button.
 (function () {
-  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'link.js', 'qrcode.mjs', 'phone.css', 'theme.css', 'peerjs.min.js'];
+  var FILES = ['phone.html', 'phone.js', 'cards.js', 'geometry.js', 'game.js', 'vision.js', 'watch.js', 'voice.js', 'link.js', 'qrcode.mjs', 'phone.css', 'theme.css', 'peerjs.min.js'];
   var errors = [], box = null;
   function show(title) {
     if (!document.body) { document.addEventListener('DOMContentLoaded', function () { show(title); }); return; }
@@ -41,7 +41,7 @@
     var t = e.target;
     if (t && t !== window && (t.src || t.href)) {
       var f = (t.src || t.href).split('/').pop().split('?')[0];
-      errors.push(t.type === 'module' ? 'Could not load ' + f + ' or a file it needs (cards.js, game.js, vision.js, link.js, geometry.js). Check they are all on GitHub.' : 'Could not load ' + f);
+      errors.push(t.type === 'module' ? 'Could not load ' + f + ' or a file it needs (cards.js, game.js, vision.js, watch.js, voice.js, link.js, geometry.js). Check they are all on GitHub.' : 'Could not load ' + f);
     }
     else errors.push((e.message || 'Error') + (e.filename ? '  (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : ''));
     show(window.__unoBooted ? 'Something went wrong' : "UNO LIVE couldn't start");
@@ -78,6 +78,7 @@
   </div>
   <div class="cam-tools" id="camTools" hidden>
     <button class="btn sm" id="btnArea">▭ Play area</button>
+    <button class="btn sm" id="btnDrawArea">▦ Draw pile</button>
     <button class="btn sm ghost" id="btnRescan">↻ Re-read</button>
     <button class="btn sm ghost" id="btnCamStop">■</button>
   </div>
@@ -86,11 +87,13 @@
 </section>
 
 <div class="proposal" id="proposal" hidden></div>
+<div class="alert" id="alert" hidden></div>
 
 <main id="panes">
   <!-- PLAY -->
   <section class="pane" data-pane="play">
     <div class="status-banner" id="statusBanner"></div>
+    <div class="voice-live" id="voiceLive" hidden></div>
     <div class="qp" id="quickPick">
       <div class="qp-head"><b id="qpTitle">Tap the card that was played</b><button class="btn sm" id="qpFix" hidden>Fix last card</button></div>
       <div class="qp-colors" id="qpColors"></div>
@@ -113,7 +116,12 @@
       <button class="btn" id="btnNewRound">New round</button>
     </div>
     <div class="players" id="players"></div>
-    <div class="card-lite"><h4>Recent events</h4><ol id="log" class="log"></ol></div>
+    <div class="card-lite"><h4>Recent events <button class="btn sm ghost" id="btnHistory" type="button">Full history</button></h4><ol id="log" class="log"></ol></div>
+    <div class="card-lite" id="historyCard" hidden>
+      <h4>Event history <span class="muted small">locked – undo can't erase it</span></h4>
+      <label class="check small"><input type="checkbox" id="histWarn"> Only warnings, corrections &amp; overrides</label>
+      <ol id="history" class="log history"></ol>
+    </div>
   </section>
 
   <!-- TEACH -->
@@ -250,11 +258,22 @@
       <button class="btn sm" id="btnSoundTest" type="button">Play test sound</button>
     </div>
     <div class="card-lite">
+      <h4>🎤 Voice colour for wild cards</h4>
+      <label class="check"><input type="checkbox" id="voEnabled"> Listen for the colour when a Wild / Wild +4 is played</label>
+      <label>Language <select id="voLang"><option value="en-US">English (US)</option><option value="en-GB">English (UK)</option><option value="en-AU">English (AU)</option><option value="es-ES">Español</option><option value="fr-FR">Français</option><option value="de-DE">Deutsch</option></select></label>
+      <div class="row"><button class="btn sm" id="btnVoiceTest" type="button">Test microphone</button><span class="muted small" id="voTest"></span></div>
+      <p class="muted small" id="voSupport"></p>
+      <p class="muted small">The player says “red”, “yellow”, “green” or “blue”. If it hears two colours or nothing clear, the table asks them to say it again – it never guesses. You can always tap the colour instead. Uses the phone's microphone.</p>
+    </div>
+    <div class="card-lite">
       <h4>Card detection</h4>
       <label class="check"><input type="checkbox" id="vEnabled"> Read cards automatically</label>
       <label class="check"><input type="checkbox" id="vAuto"> Play confident readings without asking</label>
       <label>Auto-play above <input type="range" id="vThresh" min="0.3" max="0.99" step="0.01"> <b id="vThreshV"></b></label>
       <label>Still frames before reading <input type="range" id="vStable" min="2" max="10" step="1"> <b id="vStableV"></b></label>
+      <label class="check"><input type="checkbox" id="vDraw"> Watch the draw pile (count cards people take)</label>
+      <p class="muted small" id="vDrawInfo"></p>
+      <p class="muted small">Card backs are recognised and never read as a card. If yours keep being misread, put one face down on the pile and tap <b>BACK</b> in the Teach tab.</p>
     </div>
     <div class="card-lite">
       <h4>Camera</h4>

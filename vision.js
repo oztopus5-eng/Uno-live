@@ -6,6 +6,8 @@
 //     touches the border, so the face shows up as 1–4 holes that are re-joined). Falls back to the old
 //     colour-blob finder.
 //  4. warp the card flat, read the colour: a coloured card is >=95% one hue, a wild is a mix
+//  4b. card backs (v4): a black card with a red oval and no green/blue is a BACK – never a playable card;
+//     cards cut off by the edge of the view are ignored
 //  5. read the value: compare a 24x36 "whiteness" fingerprint of the whole card (big symbol, corner
 //     indices, underlines) with the built-in deck (deck.js) + anything the user taught, both ways up
 // Held-out accuracy on the training photos: colour 100%, value 100% (1428/1428, any scale/orientation).
@@ -277,6 +279,30 @@ export function createVision(cv) {
     return { color: 'wild', confidence: f < 0.08 ? cl(0.6 + (dark / n) * 3) : cl((0.9 - purity) / 0.2) };
   }
 
+  // ------------------------------------------------------------ card backs (v4)
+  // The back of this deck is black with a big red oval and a yellow logo: lots of dark + red, some yellow,
+  // and almost no green or blue. Wild faces are also black but always show all four colours (the Wild oval,
+  // the four mini cards on a Wild +4), which is what tells them apart.
+  function backScore(card) {
+    const W = card.cols, H = card.rows, mx = Math.round(W * 0.07), my = Math.round(H * 0.06);
+    const hsv = toHSV(card), d = hsv.data; let n = 0; const c = { dark: 0, red: 0, yellow: 0, green: 0, blue: 0, white: 0 };
+    // "dark" is relative to the card's own white border: under warm projector light the black print turns a dim orange
+    const vh = new Array(256).fill(0); for (let i = 0; i < W * H; i++) vh[d[i * 3 + 2]]++;
+    const darkV = Math.max(70, 0.45 * percentileFromHist(vh, W * H, 0.97));
+    for (let y = my; y < H - my; y++) for (let x = mx; x < W - mx; x++) {
+      const i = (y * W + x) * 3, h = d[i], s = d[i + 1], v = d[i + 2]; n++;
+      if (v < darkV) { c.dark++; continue; }
+      if (s < 60 && v > 150) { c.white++; continue; }
+      if (s > 60) for (const k in HR) if (HR[k].some(([a, b]) => h >= a && h <= b)) { c[k]++; break; }
+    }
+    del(hsv);
+    const f = Object.fromEntries(Object.entries(c).map(([k, v]) => [k, v / n]));
+    const gb = f.green + f.blue, cl = (x) => Math.max(0, Math.min(1, x));
+    // each term is 1 when it looks exactly like a back and falls to 0 when it clearly doesn't
+    const score = cl((f.dark - 0.12) / 0.18) * cl((f.red - 0.08) / 0.12) * cl((0.05 - gb) / 0.03) * cl((0.35 - f.white) / 0.15);
+    return { score, f };
+  }
+
   // ------------------------------------------------------------ value fingerprint (v3)
   // whiteness relative to this card (glare on a blue card is "whiter than blue" but far less than the print),
   // 24x36, colour-independent. Includes the corner indices and the 6/9 underlines.
@@ -320,7 +346,7 @@ export function createVision(cv) {
       this.cache = new Map();
     }
     add(label, data) {
-      if (!COLORED_VALUES.includes(label) && !WILD_VALUES.includes(label)) throw new Error('Unknown label');
+      if (!COLORED_VALUES.includes(label) && !WILD_VALUES.includes(label) && label !== 'back') throw new Error('Unknown label');
       if (!data || data.length !== FW * FH) throw new Error('No card fingerprint');
       this.items.push({ id: Math.random().toString(36).slice(2, 10), label, data: Uint8Array.from(data) });
       const same = this.items.filter(i => i.label === label);
@@ -328,6 +354,12 @@ export function createVision(cv) {
     }
     removeLabel(label) { this.items = this.items.filter(i => i.label !== label); }
     clear() { this.items = []; this.cache.clear(); }
+    // best match against card backs the user taught (0 when none were taught)
+    backMatch(fp) {
+      const a = normVec(fp), b = Float32Array.from(a).reverse(); let best = 0;
+      for (const it of this.items) if (it.label === 'back') best = Math.max(best, dot(a, this.prepped(it)), dot(b, this.prepped(it)));
+      return best;
+    }
     builtinCounts() { const c = {}; for (const b of BUILTIN) c[b.label] = (c[b.label] || 0) + 1; return c; }
     userCounts() { const c = {}; for (const i of this.items) c[i.label] = (c[i.label] || 0) + 1; return c; }
     counts() { const c = this.builtinCounts(); for (const [k, v] of Object.entries(this.userCounts())) c[k] = (c[k] || 0) + v; return c; }
@@ -351,7 +383,7 @@ export function createVision(cv) {
     reset() {
       if (this.prevSmall) del(this.prevSmall);
       if (this.lastCard) del(this.lastCard);
-      Object.assign(this, { prevSmall: null, stable: 0, consistent: 0, hadMotion: true, committed: null, last: null, lastCard: null, lastSymbol: null, lastIsWild: false });
+      Object.assign(this, { prevSmall: null, stable: 0, consistent: 0, hadMotion: true, committed: null, last: null, lastCard: null, lastSymbol: null, lastIsWild: false, lastIsBack: false });
     }
     markCommittedCurrent() { if (this.last?.found) this.committed = this.last; }
 
@@ -376,23 +408,43 @@ export function createVision(cv) {
 
       const res = { found: false, motion: +motion.toFixed(2), moving, stable: this.stable, t: Date.now() };
       const best = findCardBorder(work) || findCard(work);
-      if (best) {
+      // a card cut off by the edge of the camera view is only partly visible: never read it
+      const edge = 3, partial = best && best.quad.some(([x, y]) => x < edge || y < edge || x > work.cols - 1 - edge || y > work.rows - 1 - edge);
+      if (best && partial) {
+        Object.assign(res, { found: false, partial: true });
+        this.lastSymbol = null; this.consistent = 0;
+      } else if (best) {
         const warped = warpCard(work, best.quad), card = whiteBalance(warped); del(warped);
-        const col = classifyColor(card), isWild = col.color === 'wild';
         const sym = fingerprint(card);
+        const bk = backScore(card), taught = this.templates.backMatch(sym);
+        const det = best.source === 'border' ? 0.75 + 0.25 * Math.min(1, best.score / 0.7) : 0.6 + 0.4 * Math.min(1, best.score / 0.45);
+        const isBack = bk.score >= 0.5 || taught >= 0.9 || (taught >= 0.8 && bk.score >= 0.2);
+        if (isBack) {
+          // the back of a card: never a number, colour or action card
+          Object.assign(res, { found: true, back: true, quad: best.quad.map(([x, y]) => [x / work.cols, y / work.rows]), source: best.source,
+            card: null, back_conf: Math.max(bk.score, taught), detect_conf: det, confidence: 0, color_conf: 0, value_conf: 0, alternatives: [] });
+          if (this.lastCard) del(this.lastCard);
+          this.lastCard = card; this.lastSymbol = sym; this.lastIsWild = false; this.lastIsBack = true;
+          const prev = this.last;
+          this.consistent = prev?.found && prev.back && !moved(prev.quad, res.quad) ? this.consistent + 1 : 1;
+          if (this.stable >= stableFrames && this.consistent >= stableFrames) res.back_seen = true;
+          del(work); this.last = res; res.ms = +(performance.now() - t0).toFixed(1);
+          return res;
+        }
+        this.lastIsBack = false;
+        const col = classifyColor(card), isWild = col.color === 'wild';
         const matches = this.templates.match(sym, isWild);
         const [value, vconf, alt] = decideValue(matches, isWild);
-        const det = best.source === 'border' ? 0.75 + 0.25 * Math.min(1, best.score / 0.7) : 0.6 + 0.4 * Math.min(1, best.score / 0.45);
         Object.assign(res, {
           found: true, quad: best.quad.map(([x, y]) => [x / work.cols, y / work.rows]), source: best.source,
           card: { color: col.color, value }, color_conf: col.confidence, value_conf: vconf, detect_conf: det,
-          confidence: det * col.confidence * vconf, alternatives: alt, has_symbol: !!sym,
+          confidence: det * col.confidence * vconf, alternatives: alt, has_symbol: !!sym, back_score: +bk.score.toFixed(2),
         });
         if (this.lastCard) del(this.lastCard);
         this.lastCard = card; this.lastSymbol = sym; this.lastIsWild = isWild;
         // new card = the same reading held steady for a few still frames and differs from the last one used
         const prev = this.last;
-        const same = prev?.found && prev.card.color === res.card.color && prev.card.value === res.card.value && !moved(prev.quad, res.quad);
+        const same = prev?.found && !prev.back && prev.card.color === res.card.color && prev.card.value === res.card.value && !moved(prev.quad, res.quad);
         this.consistent = same ? this.consistent + 1 : 1;
         if (this.stable >= stableFrames && this.consistent >= stableFrames && this.isNew(res)) { res.new_card = true; this.committed = res; }
       } else { this.lastSymbol = null; this.consistent = 0; }
@@ -403,13 +455,15 @@ export function createVision(cv) {
     }
     isNew(res) {
       const prev = this.committed;
-      if (!prev?.found) return true;
+      if (!prev?.found || prev.back) return true;
       if (prev.card.color !== res.card.color || prev.card.value !== res.card.value) return true;
       return moved(prev.quad, res.quad);
     }
     teach(label) {
       if (!this.lastSymbol) throw new Error('No card symbol is visible right now');
-      if (this.lastIsWild !== WILD_VALUES.includes(label)) throw new Error("That label doesn't match the card's colour (wild vs coloured)");
+      if (label === 'back' && !this.lastIsBack && !this.lastIsWild) throw new Error("That looks like a coloured card face, not a card back");
+      if (label !== 'back' && this.lastIsBack) throw new Error("That's the back of a card – tap BACK to teach it, or turn the card face up");
+      if (label !== 'back' && this.lastIsWild !== WILD_VALUES.includes(label)) throw new Error("That label doesn't match the card's colour (wild vs coloured)");
       if (this.lastSymbol.length !== FW * FH) throw new Error('No card fingerprint yet');
       this.templates.add(label, this.lastSymbol);
     }
@@ -446,5 +500,5 @@ export function createVision(cv) {
   }
 
   function warpAndBalance(work, quad) { const w = warpCard(work, quad), c = whiteBalance(w); del(w); return c; }
-  return { TemplateStore, Detector, findCard, findCardBorder, normalizeLight, warpAndBalance, classifyColor, fingerprint };
+  return { TemplateStore, Detector, findCard, findCardBorder, normalizeLight, warpAndBalance, classifyColor, fingerprint, backScore, moved };
 }

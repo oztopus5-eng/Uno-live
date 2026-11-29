@@ -66,6 +66,8 @@ const SOUNDS = {
     [1.4, 1.9, 2.3].forEach(t => noise({ t, dur: 0.5, vol: 0.25, f0: 6000, f1: 300 }));
   },
   tick: () => tone({ f0: 1800, dur: 0.025, vol: 0.1, type: 'square' }),
+  warn: () => { for (let k = 0; k < 3; k++) tone({ f0: 140, dur: 0.12, t: k * 0.16, vol: 0.3, type: 'square' }); },
+  ok: () => arp([N(19), N(24)], 0.07, { vol: 0.14, type: 'triangle' }),
   tock: () => { tone({ f0: 1400, f1: 1300, dur: 0.06, vol: 0.18 }); tone({ f0: 700, dur: 0.05, vol: 0.1, t: 0.005 }); },
   timeout: () => { tone({ f0: 220, dur: 0.18, vol: 0.3, type: 'sawtooth' }); tone({ f0: 165, dur: 0.4, t: 0.2, vol: 0.32, type: 'sawtooth' }); },
   start: () => arp([N(12), N(19), N(24)], 0.09, { vol: 0.2 }),
