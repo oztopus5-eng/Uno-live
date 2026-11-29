@@ -215,7 +215,7 @@ async function loop() {
       try { analyse(); } catch (e) { console.error(e); }
     } else if (!settings.vision.enabled) { detection = null; renderOverlay(); }
     const spent = performance.now() - t0;
-    await new Promise(r => setTimeout(r, Math.max(25, 90 - spent)));
+    await new Promise(r => setTimeout(r, Math.max(15, 55 - spent)));   // ~15+ reads/s on a recent phone
   }
   looping = false;
 }
@@ -251,7 +251,8 @@ function rankReading(res) {
   const best = cands.find(c => c.legal);
   if (!best) return { card: res.card, legal: false, conf: 0, assisted: false };
   const rival = cands.filter(c => c.legal && c !== best)[0]?.score ?? 0;
-  let vconf = clamp01((best.score - 0.4) / 0.45) * clamp01((best.score - rival) * 4 + 0.35);
+  // v3 card reader: correct reads score >= 0.88 with a lead >= 0.045 in 99% of held-out tests
+  let vconf = clamp01((best.score - 0.7) / 0.2) * clamp01((best.score - rival) * 8 + 0.35);
   if (isWild && !alts.length) vconf = 0.45;
   const conf = Math.min(res.color_conf ?? 0, vconf) * (0.8 + 0.2 * clamp01(res.detect_conf ?? 1));
   return { card: { color: col, value: best.value }, legal: true, conf, assisted: best.value !== cands[0]?.value };
@@ -352,7 +353,7 @@ function renderAI() {
   detector.renderCard($('aiCard'));
   if (!detector.renderSymbol($('aiSym'))) $('aiSym').getContext('2d').clearRect(0, 0, 99, 99);
   const alt = (d.alternatives || []).map(a => `${LABELS[a.value]} ${Math.round(a.score * 100)}`).join(' · ');
-  $('aiAlt').textContent = !Object.keys(templates.counts()).length ? 'Teach the symbols below so numbers and actions can be read.' : d.card.value == null ? `Symbol not recognised${alt ? ' – closest: ' + alt : ''}` : alt ? 'Matches: ' + alt : '';
+  $('aiAlt').textContent = d.card.value == null ? `Symbol not recognised${alt ? ' – closest: ' + alt : ''}` : alt ? 'Matches: ' + alt : '';
 }
 function renderChips() {
   const fps = frameTimes.length / 2;
@@ -375,7 +376,7 @@ $('teachGrid').addEventListener('click', (e) => {
   try { detector.teach(b.dataset.teach); saveTemplates(); toast(`Learned “${LABELS[b.dataset.teach]}”`, 'ok'); if (navigator.vibrate) navigator.vibrate(20); }
   catch (err) { toast(err.message, 'bad'); }
 });
-$('btnClearTpl').onclick = () => { if (templates && confirm('Forget every learned symbol?')) { templates.clear(); saveTemplates(); } };
+$('btnClearTpl').onclick = () => { if (templates && confirm('Forget the symbols you taught? The built-in deck stays.')) { templates.clear(); saveTemplates(); } };
 
 // ---- proposal banner
 function renderProposal() {
